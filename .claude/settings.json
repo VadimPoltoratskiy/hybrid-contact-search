@@ -1,17 +1,27 @@
 {
   "env": {
     "ENABLE_TOOL_SEARCH": "true",
-    "GITHUB_TOOLSETS": "pull-request,repo",
-    "GITHUB_READONLY": "true"
+    "HCS_MODEL_PROVIDER": "fake"
   },
   "permissions": {
     "allow": [
-      "Bash(pnpm db:generate)",
-      "Bash(pnpm typecheck *)"
+      "Bash(uv sync*)",
+      "Bash(uv run pytest*)",
+      "Bash(uv run ruff*)",
+      "Bash(uv run mypy*)",
+      "Bash(uv run lint-imports*)",
+      "Bash(uv run hcs*)",
+      "Bash(docker compose*)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git ls-files*)",
+      "Bash(git rev-parse*)"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Bash(git push*)"
     ]
-  },
-  "enabledPlugins": {
-    "github@claude-plugins-official": true
   },
   "hooks": {
     "PreToolUse": [
@@ -21,20 +31,8 @@
           {
             "type": "command",
             "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/pretooluse-commit-gate.mjs\"",
-            "timeout": 180,
-            "statusMessage": "Running tests before commit…"
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "mcp__devdigest__.*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/posttooluse-devdigest-mcp.mjs\"",
-            "timeout": 15
+            "timeout": 300,
+            "statusMessage": "Running checks before commit…"
           }
         ]
       }

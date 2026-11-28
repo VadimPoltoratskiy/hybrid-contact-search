@@ -1,206 +1,105 @@
-# Security Checklists — Quick Reference
+# Security Checklists: quick reference
 
-Compact checklists for common security scenarios. Use these for self-review before committing or creating a PR.
-
----
-
-## Pre-Commit Security Self-Review
-
-Run through this before every commit that touches server code, auth logic, or user input handling.
-
-- [ ] No hardcoded secrets, passwords, or API keys in code
-- [ ] No `.env` files staged for commit
-- [ ] User input is validated server-side (not just client-side)
-- [ ] Database queries use parameterized/typed inputs (no raw operator injection)
-- [ ] Error responses don't leak stack traces or internal paths
-- [ ] Auth middleware is applied to all protected endpoints
-- [ ] File uploads have MIME type validation, size limits, and safe naming
-- [ ] No `dangerouslySetInnerHTML` without DOMPurify sanitization
-- [ ] No `eval()`, `Function()`, or `exec()` with user input
-- [ ] Sensitive data is redacted in log output
+Self-review lists for contact_search. The architecture-reviewer uses the same lists and cites
+SEC-P2 / SEC-P3 / SEC-UI.
 
 ---
 
-## New API Endpoint Checklist
+## Before every commit touching `src/` or `tests/`
 
-When adding a new Express route/controller.
-
-### Authentication & Authorization
-- [ ] Endpoint is behind `auth` middleware (if not public)
-- [ ] Role check applied if endpoint is admin-only (`req.user.role === 'admin'`)
-- [ ] Resource ownership verified for update/delete operations (IDOR prevention)
-- [ ] Rate limiter applied (especially for login, comments, generation, uploads)
-
-### Input Validation
-- [ ] All expected fields validated (required, type, length, format)
-- [ ] Validation middleware runs BEFORE the controller
-- [ ] Input types explicitly cast (`String()`, `Number()`, `mongoose.Types.ObjectId()`)
-- [ ] Only expected fields extracted from `req.body` (no spread operator)
-- [ ] Query parameters validated and cast before use in MongoDB queries
-
-### Error Handling
-- [ ] Controller wrapped in `asyncHandler` (or has try-catch)
-- [ ] Specific error codes returned (400, 401, 403, 404, 500)
-- [ ] Error messages are generic in production (no internal details)
-- [ ] Resource not found returns 404 (not 500)
-- [ ] Duplicate key errors handled gracefully (not raw Mongoose error)
-
-### Response Security
-- [ ] Response only includes fields the user should see
-- [ ] Password hash never included in response (`toJSON` method strips it)
-- [ ] Internal IDs not leaked if not needed by client
-- [ ] Timestamps and metadata appropriate for the user's role
+- [ ] No secrets in code, fixtures or reports; no `.env` staged (`git ls-files | grep -E '(^|/)\.env$'` is empty)
+- [ ] No request, warehouse or LLM dict passed into a Mongo filter, projection or stage
+- [ ] Every `SearchStore` call passes the caller's `SecurityScope` (SEC-P2)
+- [ ] LLM output is consumed only via a `domain` `validate_*` function (SEC-P3)
+- [ ] Static UI uses `textContent` only (SEC-UI grep is empty)
+- [ ] Error responses are generic; details only in server logs
+- [ ] No `eval`/`exec`/`pickle`/`shell=True`/`yaml.load` on input
+- [ ] Logs carry no API key, bearer token, prompt with warehouse text, or full PII row
+- [ ] Hermetic tests pass with sockets disabled and `OPENAI_API_KEY` unset
 
 ---
 
-## New Dependency Checklist
+## New or changed API route (`api/routes.py`)
 
-Before adding a package to `package.json`.
+### Authentication and authorization
+- [ ] Route depends on the auth dependency (only `GET /`, static, `/healthz` are public)
+- [ ] Missing/unknown token raises 401; no default `AuthContext`
+- [ ] `SecurityScope` built from `AuthContext` via `domain/security.py`, nowhere else
+- [ ] Path ids (`search_id`) checked against the caller's `user_id`/`tenant_id`
+- [ ] Out-of-scope and missing resources both return the same 404
 
-- [ ] **Need check**: Can this be done with built-in Node.js APIs or existing dependencies?
-- [ ] **Audit**: `npm audit` shows no known vulnerabilities for this package
-- [ ] **Maintenance**: Last commit within 6 months, responsive to issues
-- [ ] **Popularity**: Reasonable download count (>10K weekly for production deps)
-- [ ] **Scope**: Package only accesses what it needs (no unnecessary network/fs/env access)
-- [ ] **Name**: Package name is correct (not a typosquat — `expres` vs `express`)
-- [ ] **License**: Compatible license (MIT, Apache 2.0, BSD — avoid GPL for proprietary code)
-- [ ] **Size**: Bundle size reasonable for what it does (check bundlephobia.com)
-- [ ] **Lock file**: `package-lock.json` updated and committed after install
+### Input
+- [ ] Request model in `api/schemas.py` with `extra="forbid"` and strict types
+- [ ] Query text capped at `HCS_QUERY_MAX_LEN`; `chunk_ids` list capped (3)
+- [ ] No client-sent passage text, scores or tenant/agent fields accepted
 
----
-
-## File Upload Checklist
-
-When implementing or modifying file upload functionality.
-
-### Configuration
-- [ ] MIME type allowlist (whitelist, not blacklist)
-- [ ] File size limit set (e.g., 5MB)
-- [ ] Single file limit per request (`files: 1`)
-- [ ] Upload directory exists and has correct permissions
-- [ ] Upload directory is NOT in the source tree (or is gitignored)
-
-### Naming & Storage
-- [ ] Filename generated server-side (timestamp + random, not user-provided)
-- [ ] File extension extracted from original and lowercased
-- [ ] No path traversal possible (`../` in filename)
-- [ ] Upload directory path resolved and validated before operations
-
-### Cleanup
-- [ ] Uploaded file deleted when associated resource is deleted
-- [ ] File deletion validates path is within upload directory
-- [ ] Failed uploads are cleaned up (multer error handler)
-- [ ] Old files replaced when resource is updated
-
-### Serving
-- [ ] Static file serving configured with `crossOriginResourcePolicy`
-- [ ] No directory listing enabled for upload directory
-- [ ] Appropriate cache headers set for uploaded files
+### Output
+- [ ] Explicit response model; no `tenant_id`, `agent_ids`, `embedding`, `links`, raw documents
+- [ ] Exceptions mapped to generic messages; degraded responses flagged, not 500s
 
 ---
 
-## Authentication Flow Checklist
+## New or changed retriever / pipeline (`adapters/mongo/`)
 
-When modifying login, registration, or token handling.
-
-### Login
-- [ ] User found by email with `isActive: true` check
-- [ ] Password compared with bcrypt (not in database query)
-- [ ] Generic error message for both "user not found" and "wrong password"
-- [ ] `loginLimiter` rate limiting applied
-- [ ] JWT signed with env secret, explicit algorithm, and expiration
-- [ ] JWT payload contains only necessary claims (userId, email, name, role)
-- [ ] Password hash never included in response
-
-### Token Verification (auth middleware)
-- [ ] Token extracted from `Authorization: Bearer <token>` header
-- [ ] `jwt.verify()` used (NOT `jwt.decode()`)
-- [ ] Expired token returns 401 with "Token expired" message
-- [ ] Invalid token returns 401 with "Invalid token" message
-- [ ] Fail-closed: `next()` only called on successful verification
-- [ ] Decoded user data set on `req.user`
-
-### Password Storage
-- [ ] bcrypt with salt rounds >= 10
-- [ ] Password hashed in pre-save hook (only if modified)
-- [ ] `comparePassword` method on User model
-- [ ] `toJSON` strips password from all responses
-- [ ] Password field has `minlength` validation
+- [ ] Builder is a pure function in `pipelines.py` with a hermetic unit test
+- [ ] Scope inside the index stage: `$search` `compound.filter` (`equals`/`in` on token fields), `$vectorSearch` `filter.$and`
+- [ ] No `$match` after `$search`/`$vectorSearch` used as the security filter
+- [ ] Field paths are constants; only validated values come from parsed input
+- [ ] No `$where`, `$function`, `$accumulator`, or `$expr`/`$regex` from input
+- [ ] `limit`, `numCandidates`, `$in` sizes bounded by constants
+- [ ] Hydration (contacts, chunks, evidence, explain, possible new leads) also takes the scope
+- [ ] Integration test covers tenant B and a restricted agent (`test_ac03_*`)
 
 ---
 
-## Deployment Security Checklist
+## New or changed LLM call (`adapters/openai_models.py`, `domain/filters.py`, `domain/extraction.py`)
 
-Before deploying to production.
-
-### Environment
-- [ ] `NODE_ENV=production` is set
-- [ ] All secrets in environment variables (not in code)
-- [ ] Default seed credentials changed or removed
-- [ ] Debug/development middleware disabled
-- [ ] `.env.example` doesn't contain real secrets
-
-### HTTP Security
-- [ ] Helmet.js enabled with appropriate configuration
-- [ ] CORS configured with explicit production origin (not wildcard)
-- [ ] HTTPS enforced (TLS termination at load balancer or reverse proxy)
-- [ ] Rate limiting active on all API routes
-- [ ] Body parser size limit set (e.g., 10MB)
-- [ ] `trust proxy` set correctly if behind reverse proxy
-
-### Database
-- [ ] MongoDB authentication enabled (username/password or x.509)
-- [ ] MongoDB TLS enabled for connections
-- [ ] MongoDB port not exposed to internet
-- [ ] Connection string in environment variable
-- [ ] Connection timeout configured
-
-### Error Handling
-- [ ] Global error handler active
-- [ ] Stack traces hidden in production responses
-- [ ] 404 handler for unmatched routes
-- [ ] Async error wrapper on all controllers
-- [ ] Process exit on critical failures (DB connection loss)
-
-### Logging & Monitoring
-- [ ] Request logging active with sensitive data redaction
-- [ ] Error logging captures context (method, URL, IP, userId)
-- [ ] Log files stored securely (not publicly accessible)
-- [ ] Log rotation configured to prevent disk exhaustion
-- [ ] Auth events logged (login success, failure, token rejection)
-
-### Dependencies
-- [ ] `npm audit` passes with no critical/high vulnerabilities
-- [ ] `package-lock.json` committed and up to date
-- [ ] No unnecessary dev dependencies in production
+- [ ] Fixed instructions; untrusted text JSON-encoded inside labelled delimiters
+- [ ] `with_structured_output(<json-schema dict>, method="function_calling")`; adapter returns a raw dict
+- [ ] Schema is closed: enums for type/intent, bounded arrays, no free-form filter object
+- [ ] `validate_*` drops unknown fields and invalid values one by one and logs each drop (AC-4)
+- [ ] Parsed `tenant_id` / `agent_ids` / index or field names are dropped, never used
+- [ ] Location re-geocoded server-side; dates clamped
+- [ ] Explanation citations are a subset of the provided `chunk_ids`
+- [ ] Timeout and error fall back to lexical with `degraded=true` and the same scope (AC-9)
+- [ ] Scripted-fake tests: injected fields, bad enum, malformed JSON, exception, delay
 
 ---
 
-## Security Incident Response Checklist
+## Static UI change (`api/static/`)
 
-If a security vulnerability is discovered in production.
-
-### Immediate (0-1 hours)
-- [ ] Assess severity and scope of the vulnerability
-- [ ] Determine if it's actively being exploited (check logs)
-- [ ] If credentials exposed: rotate all affected secrets immediately
-- [ ] If data breach: identify affected records and users
-- [ ] Create a private issue/ticket to track the incident
-
-### Short-term (1-24 hours)
-- [ ] Develop and test a fix
-- [ ] Deploy the fix to production
-- [ ] Verify the fix resolves the vulnerability
-- [ ] Review logs for any exploitation attempts
-- [ ] If user data affected: prepare notification plan
-
-### Follow-up (1-7 days)
-- [ ] Conduct root cause analysis
-- [ ] Add automated test that would catch this vulnerability
-- [ ] Update security checklists if a gap was found
-- [ ] Review similar code for the same vulnerability pattern
-- [ ] Document lessons learned
+- [ ] Text written with `textContent` / `createTextNode` only
+- [ ] No inline handlers, inline `<script>` or `javascript:` URLs in `index.html`
+- [ ] No data in `href`, `src` or `style`
+- [ ] Token kept in memory or `sessionStorage`, never in the URL
+- [ ] CSP and `nosniff` headers still served
+- [ ] `tests/unit/api/test_static.py` passes
 
 ---
 
-*Use these checklists as living documents. Update them as new patterns emerge or the stack evolves.*
+## Dependency change (P00 only)
+
+- [ ] Needed? stdlib or an existing dependency cannot do it
+- [ ] Exact name checked (no typosquat), maintained, permissive licence
+- [ ] Does not download at runtime (the reason tiktoken is excluded) or open network at import
+- [ ] Pinned in `pyproject.toml`; `uv lock` run; `uv.lock` committed with it
+- [ ] Optional: `uvx pip-audit` clean
+
+---
+
+## Local run (`docker compose up`, `hcs serve`)
+
+- [ ] atlas-local published on `127.0.0.1` only, image tag pinned
+- [ ] `hcs serve` bound to `127.0.0.1`
+- [ ] `.env` created from `.env.example` by the user, never by an agent
+- [ ] Live OpenAI runs use `HCS_DB=hcs_openai` and never gate a check
+
+---
+
+## If a vulnerability is found
+
+- [ ] Record it in the relevant `verifications/ARCH-REVIEW-<id>.md` as CRITICAL (confidence HIGH) with file, line, exploit, fix
+- [ ] If a key was exposed: tell the user to rotate it; never paste it anywhere
+- [ ] Add a failing test that reproduces it before fixing (`test_ac03_*` for scope leaks)
+- [ ] Grep for the same pattern elsewhere (`python-architecture` grep recipes)
+- [ ] Capture the lesson in `docs/INSIGHTS.md` via `/engineering-insights`

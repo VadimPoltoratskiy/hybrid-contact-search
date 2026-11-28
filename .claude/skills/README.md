@@ -1,44 +1,23 @@
 # Skills
 
-Reusable AI skills that provide specialized knowledge and workflows. Canonical location is `.claude/skills/` with a symlink at `.cursor/skills/ → ../.claude/skills` for Cursor compatibility. Shared with the team via version control.
+Project skills for **Hybrid Lexical + Semantic Contact Search**. Each lives in `.claude/skills/<name>/SKILL.md`
+(optional companion files beside it). Agents preload them through the `skills:` frontmatter in
+`.claude/agents/<role>.md`, which is authoritative if this table drifts. Skills marked "on demand" are read
+with `Read` only when a phase touches that area.
 
 ## Catalog
 
-| Skill | Scope | Description |
-|-------|-------|-------------|
-| [fastify-best-practices](fastify-best-practices/SKILL.md) | Backend | Fastify routes, plugins, JSON-schema validation, error handling |
-| [drizzle-orm-patterns](drizzle-orm-patterns/SKILL.md) | Backend | Drizzle schema, queries, relations, transactions, migrations |
-| [postgresql-table-design](postgresql-table-design/SKILL.md) | Backend | Postgres schema design, data types, indexing, constraints |
-| [onion-architecture](onion-architecture/SKILL.md) | Backend | Server layer model, module anatomy, DI container, import boundaries, anti-patterns |
-| [next-best-practices](next-best-practices/SKILL.md) | Frontend | Next.js App Router, RSC boundaries, data fetching, optimization |
-| [react-best-practices](react-best-practices/SKILL.md) | Frontend | React anti-patterns, state management, hooks rules |
-| [react-testing-library](react-testing-library/SKILL.md) | Frontend | General-purpose React Testing Library guide with Vitest |
-| [ui-architecture](ui-architecture/SKILL.md) | Frontend | App Router directory layout, colocation pattern, file naming, test placement |
-| [zod](zod/SKILL.md) | Full-stack | Zod schema validation, parsing, error handling, type inference |
-| [typescript-expert](typescript-expert/SKILL.md) | Full-stack | Type-level programming, performance, tooling, migrations |
-| [security](security/SKILL.md) | Full-stack | OWASP Top 10:2025, auth, injection, uploads, secrets |
-| [mermaid-diagram](mermaid-diagram/SKILL.md) | Shared | Mermaid diagrams in markdown (flowcharts, sequence, ERD, …) |
-| [pr-self-review](pr-self-review/SKILL.md) | Workflow | Pre-PR local gate: detect surfaces, apply all domain skills, block on CRITICAL findings |
-| [dependency-checker](dependency-checker/SKILL.md) | Workflow | Cross-package dependency audit: size, drift, internal vs external, Mermaid schematic, P0–P2/Info findings |
-| [workflow-retro](workflow-retro/SKILL.md) | Workflow | Per-branch retro: collect git-diff stats, run touched-package tests, append one ledger table row and one prose section to `docs/retros/ledger.md` |
+| Skill | Purpose | Preloaded by | On demand |
+|---|---|---|---|
+| [python-architecture](python-architecture/SKILL.md) | Layer map, rule IDs ARCH-01..08, TEST-01, P1-LEX, ports-and-fakes policy, import-linter contracts, test naming and markers. | spec-creator, implementation-planner, implementer, plan-verifier, architecture-reviewer | — |
+| [mongodb-atlas-search](mongodb-atlas-search/SKILL.md) | `$search` / `$vectorSearch` patterns, security filter as Atlas operators in `compound.filter`, index JSON, wait-until-queryable, mongot lag, atlas-local connection. | spec-creator, implementation-planner, implementer, architecture-reviewer | — |
+| [langchain-openai-adapters](langchain-openai-adapters/SKILL.md) | `ChatOpenAI` dict-schema structured output, prompts with text as quoted data, `dimensions=`, timeouts and backoff, contract the fakes must match. | implementation-planner, implementer | spec-creator, architecture-reviewer (`adapters/openai_models.py`, `adapters/fake_models.py`, prompts) |
+| [security](security/SKILL.md) | OWASP Top 10 for FastAPI + pymongo + LLMs: bearer auth, Mongo operator injection, prompt injection, SEC-P2 / SEC-P3 / SEC-UI, secrets. | spec-creator, implementation-planner, implementer, architecture-reviewer | — |
+| [mermaid-diagram](mermaid-diagram/SKILL.md) | Mermaid syntax and patterns for specs, plans and READMEs. | spec-creator | implementation-planner, any agent writing docs |
+| [engineering-insights](engineering-insights/SKILL.md) | Append dated learnings to `docs/INSIGHTS.md`, one section per area (foundation, synth, ingestion, store, query-api, ui, eval). | — | main session at S7 or via `/engineering-insights`; nudged by the Stop hook when the tree is dirty |
 
-## What Are Skills?
+## Adding a skill
 
-Skills are modular packages that extend the AI agent with specialized knowledge and workflows. Unlike rules (always applied) or agents (invoked for specific tasks), skills are loaded on-demand when the agent determines they're relevant.
-
-### Skills vs Rules vs Commands vs Agents
-
-| Type | Scope | Loaded | Purpose |
-|------|-------|--------|---------|
-| **Rules** (`.mdc`) | Project conventions | Always or by file pattern | Persistent guardrails |
-| **Commands** (`.md`) | User actions | On `/command` invocation | Slash commands |
-| **Skills** (`.md`) | Domain knowledge | On-demand by agent | Specialized knowledge |
-| **Agents** (`.md`) | Workflows | Via Task tool | Subagent orchestration |
-
-## Creating New Skills
-
-Each skill has:
-
-- `SKILL.md` — Main skill file with rules and conventions (required)
-- `examples.md` — Code examples showing good/bad patterns (recommended)
-- `references.md` — Sources and rationale (optional)
+- `SKILL.md` with `name` and a trigger-style `description` in frontmatter; keep it short, move detail to companion files.
+- Cite BLUEPRINT rule IDs instead of restating them; never contradict `docs/design/BLUEPRINT.md`.
+- Add a row here and to the `skills:` frontmatter of the agents that need it.

@@ -1,170 +1,131 @@
 ---
 name: engineering-insights
-description: Captures session learnings into per-module INSIGHTS.md files to build compounding project knowledge. Triggered at the end of any coding session lasting 30+ minutes, or whenever the user runs /engineering-insights. Extracts patterns, mistakes, decisions, and project-specific context from the current session and appends datestamped entries to the relevant module's INSIGHTS.md. Do not trigger for trivial single-file edits with no discoveries.
-allowed-tools: Read, Write, Edit, Bash, Grep, Glob
+description: "Captures session learnings into docs/INSIGHTS.md (one file, one section per area: foundation, synth, ingestion, store, query-api, ui, eval) so later sessions start smarter. Use at the end of a non-trivial coding session, when the Stop hook suggests it (dirty working tree), at stage S7 close, or when the user runs /engineering-insights. Extracts patterns, mistakes, decisions and project-specific context and appends dated entries. Skip trivial edits with no discoveries."
+allowed-tools: Read, Edit, Write, Bash, Grep, Glob
 ---
 
-# Engineering Insights — Session Capture
+# Engineering Insights: session capture
 
-Captures what you learned this session into the right module's `INSIGHTS.md` so the next session starts smarter.
+Appends what this session learned to **`docs/INSIGHTS.md`**, the only insights file. Read the
+area section before working in that area.
 
-## Modules and their INSIGHTS.md paths
+## Who writes it
 
-| Module | Path |
-|--------|------|
-| API / server | `server/insights/INSIGHTS.md` |
-| Web / client | `client/insights/INSIGHTS.md` |
-| Review pipeline | `reviewer-core/insights/INSIGHTS.md` |
-| E2E tests | `e2e/insights/INSIGHTS.md` |
+- The **main session** (or the S7 close step) writes `docs/INSIGHTS.md`.
+- Workflow subagents (implementer, plan-verifier, architecture-reviewer, researcher) **do not
+  edit it**: no phase owns it, and parallel edits collide. They list candidate insights under an
+  insights heading in their handback report (the implementer's `Notes for docs/INSIGHTS.md`);
+  the main session applies this skill to them.
 
-If a session touched multiple modules, update each one.
+## Areas: map changed paths to a section
+
+| Section | Paths |
+|---|---|
+| `## foundation` | `pyproject.toml`, `uv.lock`, `docker-compose.yml`, `Makefile`, `cli.py`, `config.py`, `ports.py`, `domain/{models,contracts,vocab,geohash,normalize}`, `adapters/{openai_models,fake_models,gazetteer}`, `adapters/mongo/client`, `bootstrap/common`, `tests/conftest.py`, `.claude/` |
+| `## synth` | `synth/**`, `bootstrap/synth`, `tests/unit/synth` |
+| `## ingestion` | `domain/{hashing,rules,extraction,entity_resolution}`, `ingestion/**`, `bootstrap/ingest`, `tests/fakes/ingest`, ingestion tests |
+| `## store` | `adapters/mongo/**` (except `client`), `indexes/*.json`, `bootstrap/indexes`, Atlas/mongot behaviour, integration fixtures |
+| `## query-api` | `domain/{filters,router,security,fusion,relaxation}`, `query/**`, `api/{app,auth,schemas,routes}`, `bootstrap/api`, `tests/fakes/search` |
+| `## ui` | `api/static/**`, `tests/unit/api/test_static.py` |
+| `## eval` | `domain/metrics`, `src/contact_search/eval/**`, `eval/golden_hand.jsonl`, `bootstrap/eval`, eval reports |
+
+An entry that spans areas goes in the area where a future reader would look first. Never add a
+new section or file.
 
 ## Workflow
 
-Copy this checklist and check off as you go:
-
 ```
-Capture Progress:
-- [ ] Step 1: Identify which modules were touched this session
-- [ ] Step 2: Reflect — extract raw learnings (see categories below)
-- [ ] Step 3: Quality-check each entry (see standards below)
-- [ ] Step 4: Read the existing INSIGHTS.md for each module (if it exists)
-- [ ] Step 5: Append new entries; do not overwrite existing ones
-- [ ] Step 6: Emit structured memory records (if studio running)
-- [ ] Step 7: Confirm entries are concrete, dated, and non-redundant
+- [ ] 1. List changed paths and map them to areas
+- [ ] 2. Extract candidate learnings (four categories)
+- [ ] 3. Quality-check each candidate; drop the weak ones
+- [ ] 4. Read the target sections of docs/INSIGHTS.md and check for duplicates
+- [ ] 5. Insert entries with Edit (append-only)
+- [ ] 6. Final check
 ```
 
-### Step 1 — Identify touched modules
-
-Run:
-```bash
-git diff --name-only HEAD 2>/dev/null || git status --short
-```
-
-Group changed files by module folder (`server/`, `client/`, `reviewer-core/`, `e2e/`).
-
-### Step 2 — Reflect and extract
-
-For each module, identify discoveries that belong to one of these four categories:
-
-**PATTERNS** — Approaches that worked reliably; reusable techniques.
-> "The `reviewQueue.ts` worker processes items in FIFO order via `pg_notify`. To avoid lost events, always call `LISTEN` before the INSERT that triggers the notify."
-
-**MISTAKES** — Errors made and how they were fixed; what to avoid next time.
-> "Used `db.transaction()` inside a Fastify `onSend` hook — this runs after the response is flushed, so the transaction was never committed. Solution: move DB writes to `preHandler`."
-
-**DECISIONS** — Architectural or design choices made and why.
-> "Chose `Promise.allSettled()` over `Promise.all()` for batch embedding calls — the API returns 429s intermittently; `allSettled` surfaces partial failures without aborting the whole batch."
-
-**CONTEXT** — Project-specific quirks, constraints, non-obvious wiring.
-> "The `secrets.json` file is read once at startup via `server/src/adapters/secrets/local.ts`. Changing it requires restarting the API process — env vars are not re-read at runtime."
-
-### Step 3 — Quality standard
-
-Before writing, validate each candidate entry against this test:
-
-| Bad (vague) | Good (specific) |
-|-------------|-----------------|
-| "Be careful with async" | "`reviewJob.ts` must `await` the Drizzle insert before calling `notify()` — fire-and-forget drops rows on load spikes" |
-| "Migrations can be tricky" | "Migrations never auto-run on boot. Always `cd server && pnpm db:migrate` first — the #1 first-run failure" |
-| "Promises can cause issues" | "`Promise.all()` in the ingest pipeline times out past 30 items — use `Promise.allSettled()` with batches of 10" |
-
-**Reject an entry if:** it could apply to any Node.js project, lacks a file path or function name, or is already in `CLAUDE.md`.
-
-### Step 4 — Read existing INSIGHTS.md
+### 1. Changed paths
 
 ```bash
-cat server/insights/INSIGHTS.md 2>/dev/null || echo "(file does not exist yet)"
+git status --short
+git diff --name-only HEAD 2>/dev/null
 ```
 
-Check for duplicates. If an existing entry covers the same point, add a dated correction note instead of a new entry.
+Also include candidate insights from subagent handback reports of this session.
 
-### Step 5 — Append entries
+### 2. Categories
 
-**NEVER use the Write tool on an existing INSIGHTS.md — that overwrites the entire file and destroys accumulated history.**
+| Tag | What | Example (format illustration) |
+|---|---|---|
+| `PATTERN` | A technique that worked and will recur | "`wait_until_searchable(coll, n)` in integration fixtures removed the flaky first query after `bulk_write`; never `sleep`." |
+| `MISTAKE` | An error made, its root cause and the fix | "Hermetic async tests errored under pytest-socket until `--allow-unix-socket` was added: the event loop's self-pipe is a unix socketpair." |
+| `DECISION` | A small choice and why (big ones go to an ADR) | "`validate_parsed_query` drops `beds` outside 0-12 instead of clamping, so AC-4 logs the drop." |
+| `CONTEXT` | A non-obvious quirk or wiring fact | "atlas-local returns `queryable: false` for several seconds after `create_search_index`; `hcs indexes apply --wait` polls `list_search_indexes`." |
 
-- **File already exists** → use `Edit` to insert the new entry text under the correct section heading (`## Patterns`, `## Mistakes`, etc.). Find the heading, place the new entry immediately below it.
-- **File does not exist** → use `Write` (only this case) to create it with this template:
+### 3. Quality bar
 
-```markdown
-# INSIGHTS.md — <Module Name>
+| Reject (vague) | Keep (specific) |
+|---|---|
+| "Be careful with async Mongo" | "`AsyncMongoClient` must be closed in `bootstrap/ingest.py:main` or `hcs ingest` hangs on exit" |
+| "Vector search can be flaky" | "`$vectorSearch` returned 0 hits right after seeding; `wait_until_searchable` on `contact_chunks` fixed `test_ac05_*`" |
+| "Watch the LLM output" | "The scripted fake's extra `tenant_id` field reached `ParsedQuery` because `FIELD_RULES` used `.get` with a default; fixed in `domain/filters.py`" |
 
-Session learnings accumulated over time. Treat as high-confidence guidance.
-Read before working in this module. Update at session end via /engineering-insights.
+Reject an entry if it:
+- could apply to any Python project, or lacks a file, function, command or rule ID;
+- restates `CLAUDE.md`, a skill, an ADR, a SPEC/PLAN or `docs/design/*`;
+- is an architectural decision: write or propose an ADR (`docs/adr/ADR-0NN-<slug>.md`) instead
+  and, at most, add a one-line `DECISION` entry pointing to it;
+- contains secrets, tokens from `data/users.json`, `.env` contents, API keys or real PII.
 
----
+### 4. Read before writing
 
-## Patterns
-
-## Decisions
-
-## Mistakes
-
-## Context
-
-## Open Questions
+```bash
+sed -n '/^## <area>$/,/^## /p' docs/INSIGHTS.md
 ```
 
-Each entry format:
+If an existing entry already covers the point, skip it. If an existing entry is wrong, add a
+new dated entry that corrects it and names the old entry's date and summary.
+
+### 5. Insert (append-only)
+
+- **Never use Write on `docs/INSIGHTS.md`** and never rewrite or delete an entry.
+- Use **Edit** to insert the entry directly below the area heading (`## <area>`), newest first.
+- Format (must match the file header):
 
 ```
-### YYYY-MM-DD — <one-line summary>
-<Concrete observation. Include file path or function name. One to three sentences max.>
+### YYYY-MM-DD: [PATTERN|MISTAKE|DECISION|CONTEXT] one-line summary
+One to three sentences. Name the file, function, command or rule ID.
 ```
 
 Example:
+
 ```
-### 2026-06-23 — allSettled required for batch embedding calls
-`reviewer-core/src/embeddings/batch.ts`: `Promise.all()` aborts on first 429.
-Switched to `Promise.allSettled()` — partial failures are logged and retried next cycle.
-```
-
-### Step 6 — Emit structured memory records (AC-26)
-
-For each module touched, distill 1–3 entries into structured memory records
-by calling `POST /memory` (local DevDigest studio must be running):
-
-- **kind**: one of `decision`, `convention`, `preference`, `fact`, `learning`
-- **scope**: `repo` (module-specific) or `global` (cross-module)
-- **confidence**: 0.0–1.0 — how certain/stable is this learning?
-- **sources**: include context string (e.g. "SPEC-08 implementation session") and
-  PR number if applicable
-- **content**: same text as the INSIGHTS.md entry, condensed to ≤ 200 chars
-
-Example curl (when studio is running on :3001):
-```bash
-curl -s -X POST http://localhost:3001/memory \
-  -H "Content-Type: application/json" \
-  -d '{"content":"...","scope":"repo","kind":"learning","confidence":0.85,"sources":[{"context":"session 2026-07-16"}]}'
+### 2026-12-02: [MISTAKE] $match after $search hid restricted-agent results
+`adapters/mongo/pipelines.py:lexical_stage` filtered scope after `$limit`, so a restricted agent got
+fewer than 10 hits. Moved scope into `compound.filter` (SEC-P2); `test_ac03_lexical_restricted_agent` covers it.
 ```
 
-Or use the Memory tab in the UI. INSIGHTS.md is still updated first — this step
-is additive. If the studio is not running, skip this step without error.
+If `docs/INSIGHTS.md` is missing (it should not be), stop and report it rather than recreating it.
 
-### Step 7 — Final check
+### 6. Final check
 
-Before finishing, verify:
-- [ ] Every entry includes a file name, function name, or CLI command
-- [ ] No entry is a restatement of generic programming knowledge
-- [ ] Nothing duplicates an existing entry or a rule already in `CLAUDE.md`
-- [ ] Each entry fits in 1–3 sentences
+- [ ] Every entry is in the right area section and uses the exact heading format
+- [ ] Every entry names a file, function, command or rule ID
+- [ ] No duplicates of existing entries, `CLAUDE.md`, skills or ADRs
+- [ ] Each body is 1-3 sentences; no secrets or PII
+- [ ] `git diff docs/INSIGHTS.md` shows only added lines
 
 ## Cadence
 
-| Session type | Action |
+| Session | Action |
 |---|---|
-| 30+ min session with discoveries | Always run |
-| Trivial single-file fix, no surprises | Skip |
-| Bug whose root cause was non-obvious | Always capture in Mistakes |
-| Architecture decision made | Always capture in Decisions |
+| Non-trivial session with discoveries | Run |
+| Stop hook nudge (dirty tree) | Run, or skip if nothing was learned |
+| S7 close | Run over all handback `Insights` from the workflow |
+| Non-obvious root cause | Always add a `MISTAKE` |
+| Trivial edit, no surprises | Skip |
 
-## What NOT to store
+## Maintenance
 
-- Information already in `CLAUDE.md` or any `README.md`
-- Generic language/framework knowledge
-- One-time edits with no recurrence risk
-- Anything inferable by reading the code
-
-## Quarterly maintenance
-
-When `INSIGHTS.md` exceeds ~50 entries, consolidate: merge related entries, remove outdated workarounds for bugs that have been fixed, and promote stable patterns to `CLAUDE.md`.
+When an area passes about 15 entries, propose (do not perform) a consolidation to the user:
+promote stable rules to `CLAUDE.md` or the relevant skill, and mark superseded entries with a new
+dated correction entry. History is never deleted without the user's approval.

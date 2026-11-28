@@ -1,106 +1,88 @@
 ---
 name: implement
-description: Execute an existing PLAN.md — implementer(s) → plan-verifier → architecture-reviewer, looping fixes back to implementer with a capped iteration budget.
-argument-hint: "<path-to-PLAN.md> [free-text extra requirements] [--design <path-or-url> ...]"
+description: Execute one existing plan (plans/PLAN-*.md) — implementer waves by Depends-on, then plan-verifier and architecture-reviewer in parallel, then one combined fix backlog loop (max 3). Never commits or pushes.
+argument-hint: "<path-to-PLAN.md> [mode:multi|single] [extra free text]"
 allowed-tools:
   - Read
+  - Write
   - Bash
   - Agent
   - AskUserQuestion
   - TodoWrite
 ---
 <objective>
-Execute an existing `PLAN.md` end-to-end through implementation and the
-mechanical/architectural quality gate, looping fixes back to `implementer` with a
-capped iteration budget, then stop and summarize.
-
-Does NOT create specs or plans — `spec-creator` and `implementation-planner` are run
-manually, beforehand, by the user, in their own chats. This command starts from an
-existing `PLAN.md` and assumes it is trustworthy ground truth for what to build.
-
-Order: `implementer`(s) → `plan-verifier` (cheap, mechanical, fail-fast) →
-`architecture-reviewer` (qualitative, only after a mechanical PASS) → summary.
-`test-writer`, `security-reviewer`, and `doc-writer` are explicitly OUT of scope —
-noted as manual follow-ups in the final summary, never invoked automatically.
+Take one approved plan (`plans/PLAN-00-foundation.md` or `plans/PLAN-SPEC-NN.md`) through
+implementation and the quality gate, loop fixes back to the owning implementer, then summarize.
+Specs and plans are NOT created here (`spec-creator`, `implementation-planner`). The plan, together
+with `docs/design/BLUEPRINT.md` (phase DAG, owned paths, rule IDs), is ground truth.
 </objective>
 
 <context>
 Arguments (`$ARGUMENTS`):
-1. Required, first token: path to an existing `PLAN.md`. If missing, or the file
-   doesn't exist, stop and ask for it (`AskUserQuestion`) — never guess a path.
-2. Optional free text after the path: extra requirements/corrections/context to pass
-   verbatim to every `implementer` spawn, on top of `PLAN.md`.
-3. Optional, repeatable `--design <path-or-url>`: design references passed through
-   to `implementer` spawns unchanged.
+1. Required, first token: plan path. Missing or not a file -> ask with `AskUserQuestion`; never guess.
+2. Optional `mode:multi` (default) or `mode:single`. Active only if the literal token is present.
+   - `multi`: phases of one wave run in parallel, but only if their owned paths are disjoint.
+   - `single`: one implementer per phase, strictly sequential in topological order.
+3. Optional free text (everything else): passed verbatim to every implementer spawn.
 
-Flag handling rule: a flag/argument is only active if its literal form is present in
-`$ARGUMENTS` — do not infer any of the above from context.
+Plan id `<id>`: from the filename, `PLAN-00-foundation.md` -> `00`, `PLAN-SPEC-03.md` -> `SPEC-03`.
 
-Iteration caps (fixed, not user-configurable per run):
-- `plan-verifier` gap-fix loop: max 3 iterations.
-- `architecture-reviewer` fix loop: max 2 iterations.
-On cap-out: STOP, do not loop further. Report the unresolved report to the user
-instead of declaring the phase done.
+Spawning a role: `Agent` with `subagent_type: "<role>"`. If the role is not registered in this
+session, use `general-purpose` and start the prompt with
+"Read and follow `.claude/agents/<role>.md` exactly."
 
-Capture `git rev-parse HEAD` as `BASE_SHA` before spawning any `implementer` — used
-to scope `architecture-reviewer`'s diff consistently across iterations regardless
-of whether `implementer` commits anything.
-
-This command never runs `git commit` itself — it leaves the working tree for the
-user to review and commit, consistent with the project's git-safety default.
+Caps: fix loop max 3 iterations; stop early on no progress. Never `git commit`, never `git push`.
+The only file this command writes is `verifications/ARCH-REVIEW-<id>.md`.
 </context>
 
 <process>
 Step 1 — Load the plan
-  Read the `PLAN.md` at the given path in full. Extract: phases, per-phase tasks,
-  stated `Execution mode` (single-agent | multi-agent), `Modules affected`, and
-  `Definition of done`.
-  If `Execution mode` isn't stated, ask the user once (`AskUserQuestion`) — never
-  silently default to one or the other.
-  Record `BASE_SHA = $(git rev-parse HEAD)`.
-  Use `TodoWrite` to track phases/steps through the run.
+  - Read the plan in full. Extract per phase: phase id (e.g. `P02a`), its `Owned paths:` line,
+    `Depends-on phases:`, and tasks `<phase>-T<n>` with their Owned paths, Depends-on,
+    Acceptance (AC / S0N-AC ids) and Test command. Missing owned paths or Depends-on -> stop and ask.
+  - Dependencies on phases outside this plan are assumed delivered; if their owned paths do not
+    exist yet, stop and report.
+  - `BASE_SHA=$(git rev-parse HEAD)`. No repo or no commit -> stop and ask (the diff base is required).
+  - Build waves by topological order of Depends-on. Inside a wave, any overlap between owned
+    paths splits the wave (run the overlapping phases one after another).
+  - `TodoWrite`: one item per phase, plus gate and fix iterations.
 
-Step 2 — Spawn implementer(s)
-  Multi-agent: one `implementer` subagent (`Agent` tool, `subagent_type:
-  "implementer"`) per independent phase, spawned in parallel. A phase with a stated
-  dependency on another phase waits for that phase's implementer to finish first
-  (sequential barrier) — do not parallelize phases the plan itself marks dependent.
-  Single-agent: one `implementer`, run sequentially in plan order.
-  Pass every implementer: the `PLAN.md` path plus its phase assignment, the optional
-  free-text extra requirements from `$ARGUMENTS`, and any `--design` references,
-  verbatim. Wait for the current wave to fully return before proceeding.
+Step 2 — Implementer waves
+  For each wave, spawn one `implementer` per phase (parallel in `multi`, sequential in `single`).
+  Each prompt contains:
+  - plan path and phase id;
+  - the phase's owned paths, and the owned paths of every other phase running concurrently
+    (must not be touched);
+  - the extra free text, verbatim.
+  Wait for the whole wave to return before starting the next. An implementer that reports
+  BLOCKED (plan ambiguity, path outside ownership, new dependency needed) -> stop and ask the user.
 
-Step 3 — plan-verifier (mechanical gate, runs first)
-  Spawn `plan-verifier` (`subagent_type: "plan-verifier"`) with the `PLAN.md` path.
-  - Verdict PASS → go to Step 4.
-  - Verdict GAPS FOUND → re-spawn `implementer` only for the flagged phases/tasks,
-    passing the `VERIFICATION.md` gap list as extra context, then re-run
-    `plan-verifier`. Count this as one iteration.
-  - After 3 iterations without a PASS: STOP. Report the last `VERIFICATION.md` and
-    the persistent gaps to the user — do not proceed to Step 4 and do not report
-    the plan as complete.
+Step 3 — Gate: verifier and reviewer IN PARALLEL (one message, two `Agent` calls)
+  - `plan-verifier`: plan path, phase id(s), `BASE_SHA`, the union of owned paths of every phase
+    run since `BASE_SHA`, output `verifications/VERIFICATION-<id>.md`. It writes that file and
+    returns the verdict (PASS | GAPS FOUND), per-task status for tasks `<phase>-T<n>`
+    (Implemented / Partial / Missing / No test) and its Gaps table, including orphaned changes.
+  - `architecture-reviewer` (code mode): plan path, `BASE_SHA`; scope = `git diff $BASE_SHA`
+    plus `git ls-files --others --exclude-standard`. It is read-only and returns its report as
+    text. The orchestrator saves that text verbatim to `verifications/ARCH-REVIEW-<id>.md`.
 
-Step 4 — architecture-reviewer (qualitative gate, only after a mechanical PASS)
-  Spawn `architecture-reviewer` (`subagent_type: "architecture-reviewer"`) scoped to
-  `git diff BASE_SHA` (fall back to `PLAN.md`'s `Modules affected` file list if the
-  diff is empty because changes are uncommitted-but-untracked).
-  - No CRITICAL/WARNING findings (verdict PASS, or SUGGESTION-only) → go to Step 5.
-  - Findings at CRITICAL/WARNING severity → re-spawn `implementer` for the affected
-    phase(s), passing the finding list (file:line, rule, recommendation) as extra
-    context, then re-run `architecture-reviewer` against the same `BASE_SHA` diff.
-    Count this as one iteration.
-  - After 2 iterations still finding CRITICAL/WARNING: STOP. Report the unresolved
-    findings to the user — do not proceed to Step 5 and do not report the plan as
-    complete.
+Step 4 — Combined fix backlog (max 3 iterations)
+  - Backlog = every row of the verifier's Gaps table (Missing, Partial, No test, orphaned change)
+    + reviewer CRITICAL + WARNING findings.
+    SUGGESTION findings are listed in the summary only.
+  - Route each item to the phase whose owned paths contain the file (verifier items: the phase
+    owning the task). An item no phase owns is blocking: report it, do not assign it.
+  - Re-spawn `implementer` for each affected phase (same parallelism rules as Step 2) with plan
+    path, phase id, owned paths, concurrent phases' owned paths, extra free text, and its backlog
+    items (file:line, rule ID or AC id, evidence, recommendation). Then re-run Step 3. That is one
+    iteration.
+  - Stop when the backlog is empty (PASS). Stop early when an iteration does not shrink the
+    backlog (no progress). After 3 iterations with items left: stop, do not declare the plan done,
+    and report every open item as blocking.
 
 Step 5 — Summary
-  Report to the user:
-  - Phases completed and their execution mode.
-  - Final `plan-verifier` verdict (and iteration count if it looped).
-  - Final `architecture-reviewer` verdict (and iteration count if it looped).
-  - Any cap-out escalation from Step 3 or Step 4, called out explicitly as blocking.
-  - Explicit next steps: "`test-writer` was not run — invoke it manually for test
-    coverage." / "`security-reviewer` and `doc-writer` are available separately —
-    not run by this command."
-  Do not run `git commit` or any other write beyond what `implementer` already did.
+  Report: plan id, `BASE_SHA`, waves and phases run, mode, iterations used; final verifier verdict
+  and reviewer verdict with report paths; open blocking items (cap-out, no progress, unowned);
+  SUGGESTION findings. State that nothing was committed: the working tree is left for review, and
+  the checkpoint commit (after a green wave) is the main session's call.
 </process>
