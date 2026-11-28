@@ -410,7 +410,9 @@ Layer placement (cited by every task):
     1. **Doc state.** Call `store.get_doc_states([doc_id])`. When the stored `tenant_id` differs,
        dead-letter with `upsert` / `tenant_conflict` and write nothing (S02-AC-35). When the
        hash is equal, count the row `skipped` and make no rules, model, embed or write call
-       (AC-11).
+       (AC-11). A `StoreError` that is not `StoreUnavailable` from this call gives `upsert` /
+       `write_error` for that document (its state cannot be read, so nothing is written and no
+       hash is committed; the next run reprocesses it). `StoreUnavailable` is re-raised.
     2. **Rules.** Call `rules.extract(doc.text)` through the module reference (S02-AC-13).
     3. **Model.** If `extraction.needs_model(...)`, call
        `asyncio.wait_for(chat.extract_signals(doc.text[:1600], source=doc.source),
@@ -425,11 +427,16 @@ Layer placement (cited by every task):
          `geohash6 = geohash.encode(lat, lng, 6)` and `geohash5 = geohash6[:5]`.
        - A coarse match sets `zip`, `city` and `neighbourhood` and leaves the geohashes null.
        - No match leaves every geo field null.
+       - `GeocoderError` from a `geocode` call counts as no match for that candidate: try the
+         next one, and when none matches leave the geo fields null. There is no dead letter,
+         because Contracts 9 has no geo stage (S02-AC-21). Log `type(exc).__name__` only.
     6. **Links (A8).** Call the directory `find_by_contact_ids`, `find_by_emails` and
        `find_by_phones` with the document's `tenant_id`. If no deterministic link results and
        the document has a `geohash6`, call `find_by_geohash6(tenant_id, geohash6)` and then
        `fuzzy_links`. `StoreUnavailable` or any other exception gives `resolve` /
-       `directory_error`.
+       `directory_error`. The spec edge case "Contact directory unavailable for a document"
+       requires this, and it is the only place a `StoreUnavailable` is dead-lettered. It is
+       caught inside this step, before the document boundary.
     7. **Chunks.** Build `ChunkDocument`s (Contracts 7).
        - `agent_ids = [doc.attrs.agent_id]`.
        - `event_date` is a UTC-midnight `datetime`.
@@ -445,8 +452,10 @@ Layer placement (cited by every task):
        `list[DocWriteResult]`, one per document (PLAN-00). Index the results by `doc_id`.
        Every result with `ok=False` (whatever its `reason`, e.g. P03's `invalid_chunk`), every
        batch document missing from `results`, and every document of the batch when the call
-       raises, gives `upsert` / `write_error` (S02-AC-31; Contracts 9 has no other write
-       code). The store's `reason` is never copied into the dead letter. Only after that, call
+       raises a `StoreError` that is not `StoreUnavailable`, gives `upsert` / `write_error`
+       (S02-AC-31; Contracts 9 has no other write code). The same applies to the batch's
+       `ok=True` documents when `commit_doc_states` raises such a `StoreError`: their hashes
+       are not committed. `StoreUnavailable` from either call is re-raised. The store's `reason` is never copied into the dead letter. Only after that, call
        `store.commit_doc_states([DocState(doc_id, tenant_id, content_hash, last_run_id=run_id), ...])`
        for the documents with `ok=True` (S02-AC-30). Count them `upserted`, and add
        `sum(r.chunks_written)` and `sum(r.chunks_deleted)` over the `ok=True` results to the
@@ -465,6 +474,12 @@ Layer placement (cited by every task):
   - AC-12: one failing document per stage (`normalise`, `extract`, `resolve`, `embed`,
     `upsert`) each writes `{run_id, stage, doc_id, reason, at}`, and the next document is still
     processed. `test_ac12_each_stage_dead_letters_and_continues`.
+  - AC-12 (store errors): `raise_on={"get_doc_states": StoreError()}` dead-letters every
+    document as `upsert` / `write_error`, writes no chunk and processes every row.
+    `raise_on={"write_document_chunks": StoreUnavailable()}` raises `StoreUnavailable` out of
+    the document loop and records no `write_error` dead letter. A geocoder stub defined in the
+    test that raises `GeocoderError` gives null geo fields and no dead letter (S02-AC-21).
+    `test_ac12_store_error_vs_unavailable`, `test_s02_ac21_geocoder_error_is_no_match`.
   - AC-10 (hermetic): a retry of the same window gives the same `iter_chunks()` output and the same
     digest, with no duplicate `chunk_id`. With `crash_after_write_doc_ids`, the replay
     reprocesses the document and the digest equals a clean run. `test_ac10_*`.
@@ -513,8 +528,11 @@ Layer placement (cited by every task):
 - Known gotchas:
   - Call rules as `rules.extract(...)` after `from contact_search.domain import rules`, so the
     S02-AC-13 monkeypatch takes effect.
-  - The per-document `except Exception` is the AC-12 boundary. It always dead-letters and logs,
-    and never passes silently. It logs `type(exc).__name__` and never `str(exc)`, because a
+  - The per-document `except Exception` is the AC-12 boundary. An `except StoreUnavailable:
+    raise` comes before it, so a store outage stops the run at T10 (exit 1) and is never
+    dead-lettered. The directory case in step 6 is the exception, because it is caught inside
+    step 6. `SimulatedCrash` is a `BaseException` and is never caught. Every other exception
+    is dead-lettered with the stage being run and logged, and never passes silently. It logs `type(exc).__name__` and never `str(exc)`, because a
     model or store message may echo prompt text, keys or row text (S02-AC-32).
   - Only the composed text, truncated to 1600 characters, and the source name are sent to the
     model. Contact-key columns are never sent (Contracts 1).
@@ -564,8 +582,23 @@ Layer placement (cited by every task):
          run_id)`, so a watermark never moves backwards. Dead letters are allowed (S02-AC-4).
        - Otherwise leave the watermark unchanged, record `exit_code = 1` and continue with the
          next source (S02-AC-5).
-       - `StoreUnavailable` from any store call exits 1 with a message that names
-         `docker compose up -d --wait`.
+       - **Run-level store errors.** Steps 2-7 run inside one `try ... except StoreError`. The
+         handler catches the base class, so `StoreUnavailable` is included. It covers every
+         `IngestStore` call: `vector_index_dimensions`, `find_foreign_embedding_model`,
+         `get_run`, `latest_run_id`, `record_run`, `get_watermarks`, `set_watermark`,
+         `append_dead_letters` and `iter_chunks`, plus the `StoreUnavailable` that T9
+         re-raises. The handler then:
+         - stops the run and makes no further `set_watermark` call, so the failing source and
+           every later source keep their watermarks;
+         - keeps the counts reached (Open question 10);
+         - appends one code-only line to `stderr`. For `StoreUnavailable` the line is
+           `error: [source=<name> ]reason=store_unavailable`, followed by the
+           `docker compose up -d --wait` hint. For any other `StoreError` it is
+           `error: [source=<name> ]reason=store_error`;
+         - returns `exit_code = 1`.
+         The line never contains `str(exc)`, `repr(exc)`, the URI or a traceback, and no
+         exception leaves `run_ingest` through `asyncio.run` (Contracts 10: exit codes 0, 1
+         and 2 only).
     7. **Report.** `digest = chunk_set_digest([c async for c in store.iter_chunks()])`. Build the
        Contracts 10 lines with `report_lines(...)`:
        - the header line with `retry_of=none` when the run is not a retry (Open question 7);
@@ -603,6 +636,11 @@ Layer placement (cited by every task):
     names `docker compose up -d --wait`. The test also asserts that `get_watermarks` appears in
     the fake's `calls`, so it proves the hook was reached. This is covered by S02-AC-5's test module as
     `test_s02_ac5_store_unreachable_exit_1`.
+  - Store error: `raise_on={"record_run": StoreError("mongodb://u:pw@h SYNTH-CANARY-x")}` makes
+    `run_ingest` return `exit_code == 1` without raising. `stderr` contains
+    `reason=store_error` and contains neither `Traceback`, nor the message text, nor `mongodb://`.
+    `record_run` appears in `calls`. The reader spy has no calls, and there is no `set_watermark`
+    call. `test_s02_ac5_store_error_exit_1_no_traceback`.
   - Test names: `test_s02_ac2_*`, `test_s02_ac3_*`, `test_s02_ac4_*`, `test_s02_ac5_*`,
     `test_s02_ac6_*`, `test_s02_ac29_*`, `test_s02_ac33_*`, `test_s02_ac36_*`.
 - Test command: `uv run pytest -q tests/unit/ingestion/test_pipeline_run.py -k "s02_ac2_ or s02_ac3_ or s02_ac4_ or s02_ac5_ or s02_ac6_ or s02_ac29_ or s02_ac33_ or s02_ac36_"`
@@ -695,8 +733,13 @@ Concurrent phases in this wave (never touch these paths):
      `datetime.combine(today, time(0, 0), UTC)`; otherwise real UTC now.
   9. Call `asyncio.run(pipeline.run_ingest(argv, deps, config))`, print `stdout` and `stderr`
      to the matching streams, close the client in `finally` and return `exit_code`.
-  10. A connection failure before the run, surfaced by P03 adapters as `StoreUnavailable`,
-      returns 1 with the `docker compose up -d --wait` hint. The URI is never printed.
+  10. Steps 5-9 run inside `try ... except StoreError` (the base class, so `StoreUnavailable`
+      is included). This catches a failure outside `run_ingest`, for example during adapter
+      construction or `client.close()`. It prints the same code-only line as P02a-T10:
+      `reason=store_unavailable` with the `docker compose up -d --wait` hint, or
+      `reason=store_error`. It returns 1. The URI, `str(exc)` and any traceback are never
+      printed. Store errors inside the run are already turned into exit 1 by `run_ingest`
+      (P02a-T10).
 - Owned paths: `src/contact_search/bootstrap/ingest.py`
 - Depends-on: P02a-T10; P03 (`MongoIngestStore`, `MongoContactDirectory`); P00 (`cli.py` dispatch of `ingest`, `bootstrap/common`, `adapters/mongo/client.py`, the gazetteer and fakes)
 - Skills: python-architecture, mongodb-atlas-search, langchain-openai-adapters, security
@@ -713,8 +756,10 @@ Concurrent phases in this wave (never touch these paths):
   - `await client.close()`: close is async in pymongo's async API.
   - Read `OPENAI_API_KEY` only through the SDK or as `SecretStr`, and never print it.
   - `HCS_LINK_CONFIDENCE_MIN` is not read here (S02-Q4).
-  - Catch `ConfigError` by its P00 class only, not a bare `Exception`, so programming errors
-    still surface in tests. Contracts 10 allows exit codes 0, 1 and 2 only, and no stack
+  - Catch `ConfigError` and `StoreError` by their P00 classes only, never a bare `Exception`,
+    so programming errors still surface in tests. Catching `StoreError` rather than only
+    `StoreUnavailable` matters, because P00 and P03 raise `StoreError` for every PyMongoError
+    that is not a connection error. Contracts 10 allows exit codes 0, 1 and 2 only, and no stack
     trace on stderr.
 
 ### P02b-T2: Integration, run lifecycle on atlas-local (batch 1)
@@ -1016,7 +1061,7 @@ PLAN-00 already provides an equivalent under another name, P02a adapts.
 | 7 | How the Contracts 10 header renders `retry_of` for a normal run. | `retry_of=none`. | Low. Format tests pin it. |
 | 8 | Stage at which `tenant_conflict` is detected. | Detected at A4, before rules and the model, so no tokens are spent. Recorded with stage `upsert` and reason `tenant_conflict`, as the spec says. | Low. |
 | 9 | A listing `property_type` outside the enum (SPEC-01 never produces one). | Treated as absent and logged as a drop. Not dead-lettered, because S02-AC-9 names only `beds`. | Low. |
-| 10 | Reconciliation line for a source that aborts mid-way (for example `StoreUnavailable`). | Print the counts reached plus an `error: source=<name> reason=<code>` line on stderr. Leave the watermark unchanged and exit 1 (S02-AC-5). The `read = upserted + skipped + dlq` assertion of S02-AC-6 is tested on completed sources. | Low. |
+| 10 | Reconciliation line for a source that aborts mid-way (any `StoreError`, including `StoreUnavailable`). | Print the counts reached plus an `error: source=<name> reason=<code>` line on stderr, where `<code>` is `store_unavailable` or `store_error` (P02a-T10 step 6). Leave the watermark unchanged and exit 1 (S02-AC-5). The `read = upserted + skipped + dlq` assertion of S02-AC-6 is tested on completed sources. | Low. |
 | 11 | **Cross-plan with PLAN-SPEC-03.** S03-AC-12 and S03-AC-25 promise exit 2 from `hcs ingest`. P03 is wave 1 and cannot run `hcs ingest`. | P03 provides `vector_index_dimensions` and `find_foreign_embedding_model` on `MongoIngestStore`, and its adapters raise `StoreUnavailable` on connection failure. The end-to-end exit-2 proof is `test_s02_ac29_*` and `test_s02_ac36_*` in P02b-T3, which PLAN-SPEC-03 cites. PLAN-00 is now settled and approved: the `IngestStore` signature set and the `DocState` / `DocWriteResult` / `ChunkDocument` shapes in R1/R2 are PLAN-00's ("Shared contracts", request-resolution table), including `write_document_chunks -> list[DocWriteResult]` and `get_watermarks() -> dict[str, datetime]`. P02a and P03 build against the same names. A store-side `ok=False` reason (e.g. P03's `invalid_chunk`) is always dead-lettered as `upsert` / `write_error`, because Contracts 9 has no other write code. | Low. Settled by PLAN-00; no open request remains for `ports.py`. |
 | 12 | S05-AC-7 forbids reading the manifest in `src/` outside synth and eval. | Only `tests/integration/test_ingestion_idempotency.py` reads `manifest.json`. No `src/` path in this plan mentions `manifest`. | Low. |
 | 13 | CR to PLAN-00: R1-R9 above. | PLAN-00 adds them. If PLAN-00 names differ, PLAN-00 wins and P02a adapts the call sites without editing P00 files. | High. P02a cannot start its pipeline task (T9) without R1-R3 and R5-R6. |

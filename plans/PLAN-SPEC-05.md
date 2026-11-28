@@ -294,6 +294,10 @@ owning phase and report the difference. Never edit that phase's files.
       case and 1 `injection_query` case;
     - `contacts.jsonl` for 2 tenants × 2 agents;
     - two small Parquet tables;
+    - a minimal `gazetteer.json` in the SPEC-01 shape (`{"version": 1, "entries": [...]}`),
+      with the entries taken from the P00 `mini_gazetteer_entries` fixture, so the T8
+      `main([])` tests can build the P00 geocoder (`bootstrap.common.build_geocoder`) from
+      this directory;
     - a matching hand golden file.
   - `tests/unit/eval/test_golden.py`
   - `tests/unit/eval/test_ground_truth.py`
@@ -394,7 +398,10 @@ owning phase and report the difference. Never edit that phase's files.
       fails.
   - **S05-AC-1, S05-AC-2, S05-AC-3** on real data, in `test_golden_seed42.py`, which is
     hermetic: no sockets and no Mongo.
-    - Set `HCS_DATA_DIR=tmp_path` with `monkeypatch`.
+    - Set `HCS_DATA_DIR=tmp_path` with `monkeypatch`, and call `monkeypatch.chdir(tmp_path)`
+      before `cli.main`, so the cwd-relative `Settings(_env_file=".env")` in P01's
+      `bootstrap/synth.main` never reads a developer's repo-root `.env` (TEST-01; as in T8
+      and T9).
     - Run `contact_search.cli.main(["synth", "--seed", "42"])`.
     - Then:
       - `load_hand` and `validate_rows` give zero defects;
@@ -637,7 +644,10 @@ owning phase and report the difference. Never edit that phase's files.
      recipe states. Its rows are still run and still listed in `rows`.
   4. Call `open_runtime()`. It returns the query services, the contact directory and
      `preflight()`. It is called only after steps 1-3 pass, so an invalid golden set never
-     touches Atlas.
+     touches Atlas. `open_runtime()` may instead return a `PreconditionFailure` (T8 maps a
+     `ConfigError` raised while building the runtime to `config_invalid`). The runner then
+     treats it like a failed preflight: a named invalid-run problem with its fix, exit 3, and
+     0 query calls.
   5. Run `preflight()`, then the relevant-contact presence check, which looks up every relevant
      id through the `ContactDirectory` contact-id lookup in the row's tenant. A missing id is
      a failure that names `hcs seed contacts` (S05-AC-26).
@@ -707,6 +717,8 @@ owning phase and report the difference. Never edit that phase's files.
       query calls.
     - A relevant contact missing from the directory fake returns 3 and names
       `hcs seed contacts`.
+    - An `open_runtime` stub returning `PreconditionFailure("config_invalid", ...)` returns
+      3, prints the name and the fix, and makes 0 query calls.
   - **S05-AC-27.**
     - A stub raising on one (row, mode) still evaluates every other row. The error is listed
       with its `query_id` and mode.
@@ -781,6 +793,15 @@ owning phase and report the difference. Never edit that phase's files.
   It then returns those services, the directory and a `preflight()` closure, which is
   `functools.partial(run_preflight, db, settings, embedder)`.
 
+  A `bootstrap.common.ConfigError` raised while building the runtime (for example
+  `build_geocoder` when `<data_dir>/gazetteer.json` is missing, or `build_chat_model` with
+  provider openai and no key) is caught in `open_runtime` and returned as
+  `PreconditionFailure("config_invalid", detail=<the ConfigError message, which names the
+  file or setting and never a value>, fix=...)`. The fix is `hcs synth --seed <n>` when the
+  message names `gazetteer.json`, and otherwise "set the named setting in `.env`". The runner
+  reports it as a named invalid-run problem and exits 3 (T7 step 4). `main` still closes the
+  client in `finally`.
+
   **`async run_preflight(db, settings, embedder) -> PreconditionFailure | None`** is a
   module-level function, so tests can call it directly with a stub `db` and no client. It
   calls the real P03 symbols and nothing else: it makes no direct pymongo call (no
@@ -814,6 +835,7 @@ owning phase and report the difference. Never edit that phase's files.
   | `numDimensions` ≠ `HCS_EMBED_DIMS` | `read_vector_dims(db) != settings.embed_dims` | `HCS_DB=hcs_<provider> hcs indexes apply --wait && hcs ingest --all` (D14) |
   | A stored `embedding_model` ≠ `embedder.model_id` | `find_foreign_embedding_model(...)` is not `None` | the same as the dimension mismatch |
   | `contact_chunks` empty | `wait_searchable` rows for `contact_chunks` sum to `expected == 0` | `hcs ingest --all` (Open question Q7) |
+| Runtime config invalid (`config_invalid`, raised before preflight) | `ConfigError` inside `open_runtime` | `hcs synth --seed <n>` when it names `gazetteer.json`, else set the named setting in `.env` |
 
   Steps 1-6 make only reads. The URI is never printed (SPEC-03 Contracts), and exception
   `message()` values are used as `detail` because they never contain the URI.
@@ -872,7 +894,14 @@ owning phase and report the difference. Never edit that phase's files.
       validation and `check_freeze` give zero defects and zero mismatches. So a 3 can only
       come from preflight. Each case then asserts that `main` returns 3, that stdout contains
       the precondition name and its `fix` string and no defect or mismatch line, and that the
-      search store and log spies record 0 calls.
+      search store and log spies record 0 calls. The T3 fixture directory contains
+      `gazetteer.json`, so `open_runtime` builds the P00 geocoder and these seven cases reach
+      preflight.
+    - **`main([])` with no gazetteer**, one extra case,
+      `test_s05_ac26_main_config_error_exits_3`: the same setup with the all-pass preflight
+      script, but `gazetteer.json` deleted from a copy of the fixture directory. `main`
+      returns 3, stdout names `config_invalid`, `gazetteer.json` and `hcs synth --seed`, and
+      the search store and log spies record 0 calls.
   - **S05-AC-21.** The token values from the registry fixture never appear in `EvalContext`
     `repr` or on stdout.
 - Test command: `uv run pytest -q tests/unit/eval/test_bootstrap_eval.py -k "s05_ac11_ or s05_ac16_ or s05_ac17_ or s05_ac21_ or s05_ac26_"`

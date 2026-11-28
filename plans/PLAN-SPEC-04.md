@@ -843,12 +843,16 @@ Concurrent phases in this wave:
       - the location as `geohash6`/`geohash5` `$in`, or `zip`/`city` `$eq`;
       - `features` `$in`;
       - `event_date` `$gte` from at 00:00 UTC and `$lt` (to + 1 day) at 00:00 UTC.
-    - Then comes a `$project` of `_id:0`, `chunk_id`, `links`, `text`, `source`, `event_date`
-      and `score: {"$meta":"vectorSearchScore"}`.
+    - Then comes a `$project` of `_id:0`, `chunk_id`, `doc_id`, `links`, `text`, `source`,
+      `event_date` and `score: {"$meta":"vectorSearchScore"}`. It carries every P00 `ChunkView`
+      field plus `score`, because P04b-T2 maps each document to `VectorHit(ChunkView)`; a
+      missing field would raise a pydantic `ValidationError` (not `StoreError`) and silently
+      degrade every hybrid search to lexical.
   - **`hydrate_filter(scope, ids)`** returns `{"contact_id":{"$in":ids},"tenant_id":t,
     "agent_ids":{"$in":agents}}`, with `CONTACT_PROJECTION`.
   - **`chunk_fetch_filter(scope, ids)`** is the same for `chunk_id`, with `CHUNK_PROJECTION`.
-    Neither projection includes `embedding`, `agent_ids`, `tenant_id`, `contact_ids`, `email`
+    `CHUNK_PROJECTION` includes `chunk_id`, `doc_id`, `source`, `event_date`, `text` and
+    `links` (every `ChunkView` field), with `_id: 0`. Neither projection includes `embedding`, `agent_ids`, `tenant_id`, `contact_ids`, `email`
     or `phone`.
 - Owned paths: `src/contact_search/adapters/mongo/pipelines.py`, `tests/unit/adapters/test_pipelines.py`
 - Depends-on: P04a (merged)
@@ -868,7 +872,9 @@ Concurrent phases in this wave:
   - S04-AC-20: `test_s04_ac20_zip_equals_on_both`.
   - S04-AC-22: `test_s04_ac22_widened_uses_geohash5_path`.
   - S04-AC-28: `test_s04_ac28_num_candidates_200_limit_50`.
-  - S04-AC-29: `test_s04_ac29_projections_exclude_forbidden_fields`.
+  - S04-AC-29: `test_s04_ac29_projections_exclude_forbidden_fields`. It also asserts that the
+    vector `$project` and `CHUNK_PROJECTION` each include every `ChunkView` field
+    (`set(ChunkView.model_fields)`), and that the vector `$project` also has `score`.
   - S04-AC-16: `test_s04_ac16_inclusive_date_range_as_utc_datetimes`.
 - Test command: `uv run pytest -q tests/unit/adapters/test_pipelines.py -k "test_ac05_ or test_s04_ac5_ or test_s04_ac9_ or test_s04_ac10_ or test_s04_ac16_ or test_s04_ac19_ or test_s04_ac20_ or test_s04_ac22_ or test_s04_ac28_ or test_s04_ac29_"`
 - Known gotchas:
@@ -1152,10 +1158,10 @@ Concurrent phases in this wave:
     `injection_rows` texts never widen scope (S04-AC-7).
   - It never edits the manifest or the golden set (P7).
 - Owned paths: `tests/integration/test_search_planted.py`
-- Depends-on: P04b-T4; and, at run time, P02b's `hcs ingest` (wave 2, see OQ-2). **S5-gated:**
-  the P04b implementer writes and collects these tests but does not run them. They are not
-  counted toward P04b verification. They run at stage S5, after P02b has merged and
-  `make e2e` has run.
+- Depends-on: P04b-T4; and, at run time, P02b's `hcs ingest` (wave 2, see OQ-2, accepted by
+  the user at plan approval). **S5-gated:** the P04b implementer writes and collects these
+  tests in wave 2 but does not run them. They are not counted toward P04b verification. They
+  run at the S5 integration gate, after P02b has merged and `make e2e` has run.
 - Skills: mongodb-atlas-search, security
 - Acceptance:
   - AC-3: `test_ac03_planted_restricted_and_cross_tenant`.
@@ -1163,7 +1169,8 @@ Concurrent phases in this wave:
   - S04-AC-7: `test_s04_ac7_planted_injection_notes_and_queries`.
   - S04-AC-19: `test_s04_ac19_planted_location_only_found`.
   - S04-AC-26: `test_s04_ac26_planted_possible_new_lead`.
-- Test command: `docker compose up -d --wait && uv run hcs indexes wait && uv run pytest -q -m integration tests/integration/test_search_planted.py`
+- Test command (S5 integration gate only; excluded from the P04b gate, which only runs
+  `uv run pytest --collect-only -q -m integration tests/integration/test_search_planted.py`): `docker compose up -d --wait && uv run hcs indexes wait && uv run pytest -q -m integration tests/integration/test_search_planted.py`
 - Known gotchas:
   - The router `query_class` (`name`, `email`, `phone`, `descriptive`) is not the manifest's
     golden `query_class`. Never assert one against the other.
@@ -1234,7 +1241,7 @@ Concurrent phases in this wave:
 The patterns keep their trailing underscore, so `test_ac13_` never matches `test_s04_ac13_`
 and `test_s04_ac1_` never matches `test_s04_ac10_` (SPEC-04 Verification).
 
-**S5-gated tests (OQ-2).** `P04b-T5 (S5)` marks the planted-case tests in
+**S5-gated tests (OQ-2, accepted at plan approval).** `P04b-T5 (S5)` marks the planted-case tests in
 `tests/integration/test_search_planted.py`. They are not run at the P04b gate and are not
 counted toward P04b verification. They are proven only at stage S5, after P02b and `make e2e`.
 At P04b close, each of AC-3, AC-7, S04-AC-7, S04-AC-19 and S04-AC-26 is still covered by
@@ -1305,7 +1312,7 @@ this plan.
 | # | Question | Proposed default | Impact |
 |---|---|---|---|
 | OQ-1 | S04-AC-8 says no *token* may be in the exclusion vocabulary, but gazetteer names can span several words ("Harrow Bay"). | Exclude a name-like query when any single token, or any contiguous run of 2-3 tokens (lower-cased), equals an exclusion term. Single-word place names and every relative-date word match as tokens. | A 2-3 word name query that equals a multi-word place name routes to `descriptive`. |
-| OQ-2 | P04b-T5 (planted cases on the e2e database) needs `hcs ingest`, which is P02b's and runs in the same wave as P04b (plan-review rule 6). **Needs explicit user acknowledgement at plan approval.** | The P04b implementer runs T4 as its gate. T5 is written and collected, then run at stage S5 after P02b has merged and `make e2e` has run. Its fixture fails loudly and never skips. T5 is not counted toward P04b verification (see the AC coverage note and the DoD). | The P04b DoD splits the integration run into T4 (gate) and T5 (S5). The planted-case evidence for AC-3, AC-7, S04-AC-7, S04-AC-19 and S04-AC-26 stays pending until S5. If the user does not accept the deferral, the alternative is to move T5 into a wave-3 follow-up task after P02b. |
+| OQ-2 | P04b-T5 (planted cases on the e2e database) needs `hcs ingest`, which is P02b's and runs in the same wave as P04b (plan-review rule 6). **Resolved: accepted by user at plan approval: P04b-T5 is written in wave 2 and executed at the S5 integration gate after P02b.** | The P04b implementer runs T4 as its gate. T5 is written and collected, then run at stage S5 after P02b has merged and `make e2e` has run. Its fixture fails loudly and never skips. T5 is not counted toward P04b verification (see the AC coverage note and the DoD). | The P04b DoD splits the integration run into T4 (gate) and T5 (S5). The planted-case evidence for AC-3, AC-7, S04-AC-7, S04-AC-19 and S04-AC-26 stays pending until S5. T5 stays in P04b; its test command is excluded from the P04b gate. |
 | OQ-3 | S04-AC-41 fixes bodies for 401, 404, 422, 503 and 500 only. A 405 (wrong method) is not listed. | Statuses outside the table return `{"detail": "<lower-cased HTTP reason phrase>"}`, for example `method not allowed`, with no internals. | Cosmetic. It keeps the "fixed body per status" invariant. |
 | OQ-4 | S04-AC-4 (empty visible agents) says "without sending any query to a store". Does the search-record write count? | The `SearchStore` gets no call and the model gets no call. One search record is still written (S04-AC-38: every completed search writes a record). | The test asserts that the `SearchStore` spy and the model spy are empty. |
 | OQ-5 | The query text passed to the explain model when the search record has no `query_text` (non-descriptive). | Pass `""`. Only descriptive hybrid searches produce semantic evidence, so this is rare. | None for HTTP. Explain stays grounded in passages only. |
@@ -1328,8 +1335,8 @@ this plan.
 - [ ] `uv run pytest -q -m "not integration and not eval"`
 - [ ] Grep checks from python-architecture section 6.3 print nothing. They are the SEC-P2 `SecurityScope(` and optional-scope greps, the P1-LEX router grep, the clock grep over `domain`/`query`, the `hash(` grep, and the TEST-01 grep over `tests/unit tests/fakes`. The SEC-P3 call-site greps are reviewed: every `.parse_query(`/`.explain(` hit feeds straight into `validate_parsed_query`/`validate_explanation`.
 - [ ] P04b (gate): `docker compose up -d --wait && uv run pytest -q -m integration tests/integration/test_search_pipelines.py tests/integration/test_access_control.py tests/integration/test_search_end_to_end.py`
-- [ ] P04b (gate): `uv run pytest --collect-only -q -m integration tests/integration/test_search_planted.py` collects the five T5 tests. They are not run, and they are not counted toward P04b verification (OQ-2, which needs user acknowledgement at plan approval).
-- [ ] Stage S5, after P02b and `make e2e`, outside the P04b gate: `docker compose up -d --wait && uv run hcs indexes wait && uv run pytest -q -m integration tests/integration/test_search_planted.py`
+- [ ] P04b (gate): `uv run pytest --collect-only -q -m integration tests/integration/test_search_planted.py` collects the five T5 tests. They are not run, and they are not counted toward P04b verification (OQ-2, accepted by the user at plan approval: T5 runs at stage S5 after P02b).
+- [ ] Stage S5 integration gate, after P02b and `make e2e`, outside the P04b gate: `docker compose up -d --wait && uv run hcs indexes wait && uv run pytest -q -m integration tests/integration/test_search_planted.py`
 - [ ] Live smoke (S5): `uv run hcs serve &` then `curl -s localhost:8000/healthz` gives `{"status":"ok"}`, and the AC-1 / AC-13 curl checks match SPEC-04 Verification
 - [ ] For every owned AC, `uv run pytest --collect-only -q -k <pattern>` lists at least one test, for each pattern in the AC coverage table (`test_ac01_` .. `test_ac13_`, `test_s04_ac1_` .. `test_s04_ac46_`)
 - [ ] No file changed outside the owned paths: `git diff --name-only "$BASE_SHA"; git ls-files --others --exclude-standard` lists only P04a paths (wave 1) or P04b paths (wave 2)

@@ -268,6 +268,12 @@ Shared test support (created in T1, extended by later tasks):
       falls in the batch-1 window.
     - At least one document longer than 1600 characters in `showing_notes.note` and in
       `call_summaries.summary`, built by joining templates.
+    - Per tenant, one background `showing_notes` row whose `note` is longer than 3200
+      characters (joined templates), referenced by no manifest list (expected docs, injection,
+      adversarial, corrupt). It is reserved through the quota/reservation API (for example
+      `warehouse.reserved(ds, tenant_id, "shrink_note") -> showing_id`), so T4 and T5 never take
+      it and T6 picks it as the `shrunk` target without editing `warehouse.py`. Its content never
+      depends on `params.batch`.
     - Text never contains `c_\d{5}`, `pc_`, kind identifiers or class words (Open question 8).
   - Extend `generate.py` with the warehouse stage.
 - Owned paths: `src/contact_search/synth/schemas.py`, `src/contact_search/synth/warehouse.py`,
@@ -303,7 +309,9 @@ Shared test support (created in T1, extended by later tasks):
     - Every `updated_at` is at least its event date (for corrupt rows with a null or unparsable
       date, only `updated_at` is checked) and at least 30 days before `today`.
   - **S01-AC-28 (long documents)**: `test_s01_ac28_long_document_per_free_text_source`: at least
-    one `note` and one `summary` longer than 1600 characters.
+    one `note` and one `summary` longer than 1600 characters; and per tenant, the reserved
+    `shrink_note` row exists, is a `showing_notes` row of that tenant with a `note` longer than
+    3200 characters, and its `showing_id` is in no manifest list.
 - Test command: `uv run pytest -q tests/unit/synth -k "s01_ac3_ or s01_ac4_ or s01_ac6_ or s01_ac23_ or s01_ac24_ or s01_ac28_"`
 - Known gotchas:
   - Build Arrow tables from explicit typed arrays, never `from_pandas` (pandas metadata breaks
@@ -518,8 +526,9 @@ Shared test support (created in T1, extended by later tasks):
     - 1 `noncontracted_only` (only `updated_at` and `internal_memo` change);
     - 2 `text_changed` (the text-bearing field is rewritten from templates);
     - 2 `new` (new keys above every batch-1 key);
-    - 1 `shrunk` `showing_notes` row (the batch-1 note is longer than 3200 characters, reserved by
-      T3; the batch-2 note is shorter than 1600);
+    - 1 `shrunk` `showing_notes` row: the T3 `shrink_note` reservation for the tenant (batch-1
+      note longer than 3200 characters, read through the T3 reservation API); the batch-2 note is
+      shorter than 1600;
     - the batch-2 corrupt `crm_activity` `malformed_json` row (new key, listed in `corrupt_rows`
       with batch 2 and in `batch_changes` as `corrupt`).
   - Change targets are drawn only from background rows that no manifest list references
@@ -694,6 +703,12 @@ Shared test support (created in T1, extended by later tasks):
       so it exits 1 and the message names the path.
     - `test_s01_ac30_cli_usage_errors_exit_2`: no `--seed`, `--seed -1`, `--seed x` and
       `--batch 3` each exit 2.
+    - `test_s01_ac30_cli_invariant_violation_exits_1`: after a first successful run, monkeypatch a
+      synth stage to break an invariant (for example clear one contact's `agent_ids`, as in T7),
+      then call `contact_search.cli.main(["synth", "--seed", "42"])`. It returns 1; stderr is one
+      line containing the `S01-AC-NN` code (here `S01-AC-2`) and no token from `users.json`; the
+      previously written artifact set is byte-identical (SHA-256 per file) and the file set is
+      unchanged.
   - **S01-AC-31 (no network or model code)**: `test_s01_ac31_subprocess_imports_no_db_or_model`.
     A subprocess (with `cwd=tmp_path` and an explicit `env`) runs synth, then prints `sorted(m for m in sys.modules if
     m.split('.')[0] in {'pymongo', 'bson', 'openai', 'langchain_openai', 'langchain_core'})`, and
@@ -721,6 +736,10 @@ Shared test support (created in T1, extended by later tasks):
     `test_s01_ac31_subprocess_imports_no_db_or_model`.
   - Do not print `data_dir` contents or tokens in error paths. Use `stderr` for errors and
     `stdout` for the summary.
+  - `bootstrap/synth.py` must not contain the literals `manifest.json` or `golden_hand.jsonl`
+    anywhere (code, docstrings or comments): PLAN-SPEC-05's S05-AC-7 test scans
+    `src/contact_search/**/*.py` outside `eval/` and `synth/` for them. Artifact names live only
+    in `synth/render.py` and `synth/writer.py`; the summary is built from `RunSummary`.
 
 ## AC coverage
 | AC | Tasks | Test pattern | Marker |
@@ -811,6 +830,7 @@ P01 cannot edit these P00 files. Each item is the exact contract P01 code and te
   - `grep -rnE '(^|[^_.a-zA-Z])hash\(' src/contact_search/synth`
   - `grep -rnE 'date\.today\(|datetime\.(now|utcnow)\(' src/contact_search/synth`
   - `grep -rnE '^\s*(import|from)\s+(faker|tiktoken|secrets)\b' src/contact_search/synth`
+  - `grep -n 'manifest.json' src/contact_search/bootstrap/synth.py` (S05-AC-7)
 - [ ] `HCS_TODAY=2026-06-01 HCS_DATA_DIR=$(mktemp -d) uv run hcs synth --seed 42` exits 0 and prints the nine summary lines
 - [ ] `uv run pytest --collect-only -q tests/unit/synth -k "s01_acK_"` lists at least one test for every K in 1..34 (trailing underscore, so `s01_ac1_` does not match `s01_ac10_`)
 - [ ] No file changed outside `src/contact_search/synth/**`, `src/contact_search/bootstrap/synth.py` and `tests/unit/synth/**` (`git diff --name-only "$BASE_SHA"; git ls-files --others --exclude-standard`)

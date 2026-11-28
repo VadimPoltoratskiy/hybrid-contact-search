@@ -469,8 +469,11 @@ adapters, ARCH-06):
 `Gazetteer`, the fakes, `create_client`, `DEFAULT_URI`) is done lazily inside the fixture body
 that needs it, so the conftest loads before P00-T5..T9 exist and P00-T12 depends on P00-T1 only:
 - `pytest_plugins = ("pytester",)`.
-- `pytest_collection_modifyitems`: `integration`- and `eval`-marked items get `enable_socket`
-  and `allow_hosts(["127.0.0.1", "::1"])`.
+- `pytest_collection_modifyitems`: `integration`- and `eval`-marked items get only the
+  `allow_hosts(["127.0.0.1", "::1"])` marker, which is enough under the global
+  `--disable-socket`. They never get `enable_socket`: pytest-socket checks `enable_socket`
+  first in `pytest_runtest_setup` and returns before `allow_hosts` is read, so adding it would
+  give those items unrestricted network.
 - An autouse `_hermetic_env` fixture, applied to every test:
   - sets `HCS_MODEL_PROVIDER=fake` and `HCS_TODAY=2026-06-01`;
   - deletes `OPENAI_API_KEY`, `LANGSMITH_TRACING`, `LANGCHAIN_TRACING_V2`,
@@ -1070,7 +1073,8 @@ that needs it, so the conftest loads before P00-T5..T9 exist and P00-T12 depends
 - Action: write `tests/conftest.py` with the fixtures in "Shared contracts" (TEST-01, A.9,
   python-architecture section 7). It must:
   - capture the original environment at import, for `atlas_uri` and `e2e_db_name`;
-  - enable sockets, limited to localhost, only for `integration` and `eval` items;
+  - allow sockets to localhost only, and only for `integration` and `eval` items, through the
+    `allow_hosts` marker alone (never `enable_socket`);
   - provide the Atlas name factories, which drop with a sync `pymongo.MongoClient`, so they
     work from sync tests, async tests and module scope;
   - never call `pytest.skip` for an unreachable Atlas;
@@ -1089,12 +1093,33 @@ that needs it, so the conftest loads before P00-T5..T9 exist and P00-T12 depends
     `await asyncio.sleep(0)` passes, which proves the unix socketpair is allowed.
   - `test_s00_ac9_env_forced`:
     - `os.environ["HCS_MODEL_PROVIDER"] == "fake"` and `HCS_TODAY == "2026-06-01"`;
-    - `OPENAI_API_KEY` is absent even when the session started with one (the test sets it via
-      pytester);
+    - `OPENAI_API_KEY` is absent even when the session started with one: the outer test calls
+      `monkeypatch.setenv("OPENAI_API_KEY", "dummy-not-a-key")`, then runs an inner session
+      (see "Inner pytester sessions" below) whose test asserts the variable is absent, and
+      expects `passed=1`;
     - `HCS_DB == "hcs_test_default"`;
     - `HCS_DATA_DIR` is not set by the fixture.
-  - `test_s00_ac9_unknown_marker_rejected` runs pytester with `@pytest.mark.slow` and gets a
-    collection error.
+  - `test_s00_ac9_unknown_marker_rejected` runs an inner session (see below) with
+    `@pytest.mark.slow` and gets a collection error (`errors=1`, non-zero exit), which only
+    happens because the project `--strict-markers` is loaded.
+  - `test_s00_ac9_integration_sockets_localhost_only` runs an inner session (see below) with
+    two `@pytest.mark.integration` tests. One connects to `("192.0.2.1", 9)` (TEST-NET, not
+    loopback) and expects `pytest_socket.SocketConnectBlockedError`. The other opens
+    `socket.create_server(("127.0.0.1", 0))` and connects to it successfully. The outcome is
+    `passed=2`.
+  - Inner pytester sessions (all of the above that use pytester, and P00-T14's fail-not-skip
+    test): pytester's tmp rootdir has neither the project `[tool.pytest.ini_options]` nor
+    `tests/conftest.py`, so the inner session must be given both explicitly:
+    - compute `REPO_ROOT = Path(__file__).resolve().parents[3]` at module level (`parents[2]`
+      in `tests/integration/`), because pytester changes the working directory;
+    - `pytester.makeconftest((REPO_ROOT / "tests/conftest.py").read_text())`;
+    - `pytester.makepyprojecttoml((REPO_ROOT / "pyproject.toml").read_text())`, which carries
+      the `[tool.pytest.ini_options]` block (`--strict-markers`, `--disable-socket`,
+      `--allow-unix-socket`, the markers);
+    - write the inner test file with `pytester.makepyfile(...)` and pass its path to
+      `runpytest_subprocess(str(path))`, so the `testpaths = ["tests"]` setting is not used;
+    - set any environment the inner session needs with `monkeypatch.setenv` before
+      `runpytest_subprocess`, because the subprocess inherits `os.environ`.
   - TEST-01 grep:
     `grep -rnE '^\s*(import|from)\s+(openai|langchain_openai)\b' tests/unit tests/fakes`
     prints nothing.
@@ -1157,9 +1182,10 @@ that needs it, so the conftest loads before P00-T5..T9 exist and P00-T12 depends
       empty capture can never pass.
       The full `e2e` can pass only after wave 3. P00 checks its structure.
   - `.env.example`:
-    - every A.3 setting as `HCS_<NAME>=` with its default, or commented with the per-provider
-      defaults;
-    - `OPENAI_API_KEY=`, empty;
+    - every A.3 setting except `openai_api_key` as `HCS_<NAME>=` with its default, or
+      commented with the per-provider defaults;
+    - `OPENAI_API_KEY=`, empty (`openai_api_key` is read only from `OPENAI_API_KEY` through its
+      validation alias, so there is no `HCS_OPENAI_API_KEY` line);
     - no values that look like secrets.
 - Owned paths: `docker-compose.yml`, `Makefile`, `.env.example`, `tests/unit/foundation/test_project.py`
 - Depends-on: P00-T1, P00-T5
@@ -1169,9 +1195,10 @@ that needs it, so the conftest loads before P00-T5..T9 exist and P00-T12 depends
     that the image line matches `mongodb/mongodb-atlas-local:8\.0\.\d+@sha256:[0-9a-f]{64}`
     and does not contain `latest`, that the port binding starts with `127.0.0.1:`, and that
     there is a `healthcheck:` block.
-  - `test_s00_ac15_env_example_lists_every_setting`: every `Settings.model_fields` name appears
-    as `HCS_<UPPER>`, `OPENAI_API_KEY=` has an empty value, and no line matches the security
-    skill's secret patterns.
+  - `test_s00_ac15_env_example_lists_every_setting`: every `Settings.model_fields` name except
+    `openai_api_key` appears as `HCS_<UPPER>`; separately, `OPENAI_API_KEY=` is present with an
+    empty value and `HCS_OPENAI_API_KEY` does not appear anywhere in the file; no line matches
+    the security skill's secret patterns.
   - `test_s00_ac15_makefile_e2e_sequence`: `make -n e2e` output contains, in order, `synth --seed 42`,
     `indexes apply --wait`, `seed contacts`, `ingest --all` (3 occurrences, the last with
     `--retry-window`), `indexes wait`, `-m integration`, `serve` and `eval --modes lexical,semantic,hybrid --gate`.
@@ -1274,9 +1301,13 @@ that needs it, so the conftest loads before P00-T5..T9 exist and P00-T12 depends
       (`record_property`) whether `OperationFailure` was raised and, if so, `exc.code`,
       `exc.details.get("codeName")` and the message prefix. It asserts that at least one of the
       two calls raises `OperationFailure`, which is what P03's create-race handling relies on.
-    - `test_s00_ac9_atlas_fixture_fails_when_unreachable`: pytester `runpytest_subprocess` with
-      `HCS_MONGODB_URI=mongodb://127.0.0.1:1/?directConnection=true` and one test that uses
-      `atlas_uri`. The outcome is `failed=1, skipped=0`, and the output contains
+    - `test_s00_ac9_atlas_fixture_fails_when_unreachable`: an inner pytester session built as
+      in P00-T12 "Inner pytester sessions" (project conftest via `pytester.makeconftest`,
+      project `pyproject.toml` via `pytester.makepyprojecttoml`), with
+      `monkeypatch.setenv("HCS_MONGODB_URI", "mongodb://127.0.0.1:1/?directConnection=true")`
+      before `runpytest_subprocess`, and one `@pytest.mark.integration` test that uses
+      `atlas_uri`. `pytest.fail` raised in fixture setup is reported as an error, so the
+      outcome is `errors=1, failed=0, skipped=0, passed=0`, and the output contains
       `docker compose up -d --wait`.
 - Owned paths: `tests/integration/test_atlas_capabilities.py`
 - Depends-on: P00-T7, P00-T9, P00-T12, P00-T13
@@ -1349,7 +1380,7 @@ planner Step 3 requires (Open question 10). P00 owns no design AC.
 | S00-AC-6 | Settings: every A.3 field, provider defaults, secrets hidden; bootstrap wiring | T5, T10 | `test_s00_ac6_*` | hermetic |
 | S00-AC-7 | CLI lazy dispatch table, argv rule, not-implemented message | T11 | `test_s00_ac7_*` | hermetic |
 | S00-AC-8 | Seven async ports; `SearchStore` requires `scope: SecurityScope` | T4 | `test_s00_ac8_*` | hermetic |
-| S00-AC-9 | Hermetic harness: TCP blocked, env forced, strict markers, Atlas fixture fails (not skips) | T9, T12, T14 | `test_s00_ac9_*` | hermetic + integration |
+| S00-AC-9 | Hermetic harness: TCP blocked, integration/eval sockets localhost-only, env forced, strict markers, Atlas fixture fails (not skips) | T9, T12, T14 | `test_s00_ac9_*` | hermetic + integration |
 | S00-AC-10 | Fake container never imports `langchain_openai`, `openai` or `tiktoken` | T10 | `test_s00_ac10_*` | hermetic |
 | S00-AC-11 | Email, phone (E.164), name, place and query normalisation | T3 | `test_s00_ac11_*` | hermetic |
 | S00-AC-12 | Gazetteer lookup, precision, scan, place tokens, file errors | T6 | `test_s00_ac12_*` | hermetic |
