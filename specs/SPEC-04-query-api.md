@@ -1,5 +1,5 @@
 # SPEC-04: Query path and search API
-Status: draft
+Status: approved
 Area: query-api
 Phases: P04a (hermetic: router, filter validation, scope, fusion, relaxation, query service, API), P04b (Mongo search store, pipelines, search log, `hcs serve` wiring, integration tests)
 Owns: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-7, AC-8, AC-9, AC-13, S04-AC-1..S04-AC-46   Depends on: SPEC-01 (`users.json` token registry, gazetteer, controlled vocabulary inputs, planted cases), SPEC-02 (chunk content: `links`, `contact_ids`, link confidence values, non-empty `agent_ids` per D8, `event_date` as a date), SPEC-03 (`contacts` and `contact_chunks` documents, `contacts_search` and `contact_chunks_vec` definitions, `search_log` collection with unique `search_id`, the search-visibility wait), SPEC-06 (S06-AC-1, S06-AC-2: page content and its CSP / `nosniff` headers, served through this spec's static mount), P00 foundation (email/phone normalisation, geohash encode and neighbours, vocabulary, fake models, ports), ADR-002, ADR-003, ADR-007, ADR-009, ADR-011, ADR-012
@@ -71,8 +71,8 @@ Principles that bind this area and how they are proved:
 - B7 signals beyond D12: "contact opened" is covered by the `open` event, but "lead created
   from search" and "new contact created within 10 minutes of a failed search" are out of scope.
 - A NestJS caller (ADR-011), native `$rankFusion` (ADR-003) and a real geocoder (ADR-009).
-- Latency SLOs, rate limiting, pagination, and display of the parsed filters (S04-Q21,
-  S04-Q22).
+- Latency SLOs and rate limiting. Pagination or "load more" beyond the result cap, and
+  display of the parsed filters, are out of scope by decision (S04-Q21, S04-Q22).
 
 ## Actors and data provenance
 
@@ -131,7 +131,7 @@ Spec-local criteria:
 | **Query handling and model budget** | |
 | S04-AC-11 | If the received `query` is longer than `HCS_QUERY_MAX_LEN` characters, or is empty or whitespace-only after normalisation, then the system shall respond 422 with the fixed invalid-request body and shall make no model call and no store operation (S04-Q5). |
 | S04-AC-12 | While a search runs on the hybrid path, the system shall make at most one parse call, with the normalised query and the injected `today`; at most one query-embedding call; and no explanation call. |
-| S04-AC-13 | When a hybrid-path search uses a normalised query and `today` that a previous successful parse already used, the system shall reuse that validated parse without calling the chat model (DESIGN B2, S04-Q13). |
+| S04-AC-13 | When a hybrid-path search uses a normalised query and `today` that a previous successful parse already used, the system shall reuse that validated parse without calling the chat model. The cache shall be in-process, keyed by (normalised query, `today`), hold only successful validated parses, and keep at most 1024 entries with least-recently-used eviction (DESIGN B2, S04-Q13). |
 | **Filter validation (closed schema, DESIGN 3.5)** | |
 | S04-AC-14 | The system shall validate each parsed field independently against the closed schema. A drop of one field shall leave every other valid field in place. Each drop shall be logged with the search id, the field path and a reason, and never with the dropped value. |
 | S04-AC-15 | If the parse output is not a JSON object, then the system shall treat every field as dropped, log one malformed-output event, and continue on the hybrid path with no parsed filters and `degraded` false (S04-Q11). |
@@ -143,7 +143,7 @@ Spec-local criteria:
 | S04-AC-20 | When the validated `location_text` geocodes only to a zip or a city, the system shall pre-filter vector retrieval on equality of `zip` or `city` with the gazetteer's canonical value, add equality on the same field to the lexical filter clause, and add no geohash filter. |
 | S04-AC-21 | If the validated `location_text` does not geocode, or the geocoder raises an error, then the system shall drop the location, log the drop with reason `not_geocodable`, and apply no location filter to either retriever. |
 | **Relaxation (DESIGN B4)** | |
-| S04-AC-22 | When filtered vector retrieval returns fewer chunks than the relaxation threshold (S04-Q1), the system shall relax in this fixed order: drop the timeframe, then widen the fine-location filter from `geohash6` to the 9 cells made of the point's `geohash5` cell and its 8 neighbours, then drop the features. It shall skip any step whose filter is absent, re-run vector retrieval after each applied step with the same query vector, stop at the first step that meets the threshold, and list each applied step in `relaxations` in order. |
+| S04-AC-22 | When filtered vector retrieval returns fewer than 10 chunks (the fixed relaxation threshold, S04-Q1), the system shall relax in this fixed order: drop the timeframe, then widen the fine-location filter from `geohash6` to the 9 cells made of the point's `geohash5` cell and its 8 neighbours, then drop the features. It shall skip any step whose filter is absent, re-run vector retrieval after each applied step with the same query vector, stop at the first step that returns at least 10 chunks, and list each applied step in `relaxations` in order. |
 | S04-AC-23 | The system shall keep the security scope, and any zip or city location filter, unchanged in every relaxation step, and shall not apply relaxation to the lexical retriever. |
 | **Grouping, fusion and evidence** | |
 | S04-AC-24 | The system shall rank the semantic list by each contact's best chunk vector score (ties by `contact_id` ascending) and the lexical list by search score (ties by `contact_id` ascending). It shall score each contact as the sum over the lists it appears in of 1 / (`HCS_RRF_K` + rank), with 1-based ranks. Results shall be ordered by that score descending, ties by `contact_id` ascending. Each result shall report `lexical_rank` and `semantic_rank` only for the lists it appears in. |
@@ -199,7 +199,7 @@ flowchart TD
   EM -- "timeout, error or bad vector" --> DEG
   EM --> VS["Vector retrieval with scope pre-filter"]
   VS -- "store error" --> DEG
-  VS --> T{"Fewer chunks than threshold AND a step remains?"}
+  VS --> T{"Fewer than 10 chunks AND a step remains?"}
   T -- yes --> RS["Apply next relaxation step, record it"] --> VS
   T -- no --> GR["Group chunks by qualifying links, possible new leads"]
   GR --> HY["Hydrate semantic contacts under scope"]
@@ -519,10 +519,11 @@ Response 200:
 - Settings consumed (A.3, none added): `HCS_MODEL_PROVIDER`, `HCS_CHAT_MODEL`,
   `HCS_EMBED_MODEL`, `HCS_EMBED_DIMS`, `HCS_MONGODB_URI`, `HCS_DB`, `HCS_SEMANTIC_ENABLED`
   (default true), `HCS_PARSE_TIMEOUT_MS` (200 fake / 1500 openai, D4), `HCS_SEARCH_TIMEOUT_MS`
-  (default per S04-Q3), `HCS_TODAY`, `HCS_DATA_DIR`, `HCS_RRF_K` (60),
+  (1000 fake / 3000 openai; bounds the semantic path after routing and the explain call, S04-Q3), `HCS_TODAY`, `HCS_DATA_DIR`, `HCS_RRF_K` (60),
   `HCS_LINK_CONFIDENCE_MIN` (0.9) and `HCS_QUERY_MAX_LEN` (300).
-- Fixed constants, not settings: relaxation threshold (S04-Q1), result sizes (S04-Q2), parse
-  cache bound (S04-Q13) and explanation length cap (S04-Q16).
+- Fixed constants, not settings: relaxation threshold 10 chunks (S04-Q1); result sizes 20
+  results, 5 possible new leads, lexical retriever limit 50 (S04-Q2); parse cache bound 1024
+  entries, least-recently-used (S04-Q13); explanation length cap 300 characters (S04-Q16).
 
 ### Eval-facing modes (consumed by SPEC-05; S04-Q19)
 
@@ -547,14 +548,14 @@ Each in-process result also carries an applied-filter trace, in the shape SPEC-0
 | Case | Expected outcome |
 |---|---|
 | Empty, whitespace-only or control-character-only query | 422 fixed body, no work (S04-AC-11). |
-| Query of 301 characters | 422 (S04-Q5 default). Exactly 300 is accepted. |
+| Query of 301 characters | 422 (S04-Q5: reject, never truncate). Exactly 300 is accepted. |
 | `query` sent as a number, list or `{"$ne": null}` | 422 (S04-AC-3). It is never used as a filter. |
 | Body carries `tenant_id` or `agent_ids` next to `query` | 422. The scope is never read from the body (S04-AC-3). |
 | `JOHN.SMITH@EXAMPLE.TEST` | `email` class. The baseline uses the normalised email (S04-AC-8, S04-AC-9). |
 | `(512) 555-0143`, `+1 512 555 0143` | `phone` class if the P00 normaliser yields E.164; otherwise the next rule applies. |
 | `O'Brien-Smith` | `name` class (apostrophe and hyphen allowed). |
 | `Pedersn` (typo) | `name` class. The fuzzy baseline (`maxEdits` 2) finds Pedersen (AC-1). |
-| `last spring`, `pool`, `Lakeview`, `condo` | `descriptive`, because each is in the router exclusion vocabulary (S04-Q10 default). |
+| `last spring`, `pool`, `Lakeview`, `condo` | `descriptive`, because each is in the router exclusion vocabulary (S04-Q10). |
 | `Dana Pedersen Austin` | `descriptive` (location term). The parse yields a `name_fragment` and a location, and both retrievers run. |
 | Four or more name-like tokens | `descriptive`. |
 | Flag off, descriptive query | Baseline only. `degraded` false, `relaxations` empty, no evidence or leads, 0 model and 0 vector calls (AC-13). |
@@ -569,7 +570,7 @@ Each in-process result also carries an applied-filter trace, in the shape SPEC-0
 | Timeframe entirely in the future | Both bounds clamp to `today`, so `from` = `to` = `today`. Kept as a one-day window (S04-AC-16). |
 | Timeframe 11-12 years ago | `to` < `today` - 10 years after clamping `from`, so `from` > `to`. Dropped and logged. |
 | `from` later than `to` | Dropped and logged. |
-| Only `from` given | `to` = `today` (S04-Q6 default). |
+| Only `from` given | `to` = `today` (S04-Q6). |
 | `today` is 29 February | `today` - 10 years is 28 February of that year. |
 | `location_text` "Atlantis" (not in the gazetteer) | Dropped as `not_geocodable`. No location filter. The lexical retriever is skipped unless a name fragment exists (S04-AC-10, S04-AC-21). |
 | Coarse location (zip or city) and no name fragment | Lexical retriever skipped (empty `should`). Semantic with zip/city equality only. |
@@ -579,7 +580,7 @@ Each in-process result also carries an applied-filter trace, in the shape SPEC-0
 | Below threshold with a coarse location only | No location step (zip/city is never relaxed). Other steps apply if present (S04-AC-23). |
 | Both retrievers return nothing | 200 with empty `results` and `possible_new_leads`. Relaxations are reported if applied. |
 | Chunk in scope, linked to a contact owned by an agent outside the caller's visibility | Contact does not hydrate. The contact and its chunks are omitted and not shown as new leads (S04-AC-6). |
-| Chunk linked only at confidence 0.85 (below 0.9) | Not evidence for that contact. Returned as a possible new lead (S04-Q8 default). The contact appears only if it is lexically matched (S04-AC-25, S04-AC-26). |
+| Chunk linked only at confidence 0.85 (below 0.9) | Not evidence for that contact. Returned as a possible new lead (S04-Q8). The contact appears only if it is lexically matched (S04-AC-25, S04-AC-26). |
 | Contact with 7 qualifying chunks | Top 3 by vector score become evidence (S04-AC-27). |
 | Same chunk linked to two contacts | Evidence for both, if both links qualify and both hydrate. |
 | Contact in both lists | One result with both ranks and the summed RRF score (S04-AC-24). |
@@ -596,11 +597,14 @@ Each in-process result also carries an applied-filter trace, in the shape SPEC-0
 | Search-record write fails | The response is still returned. Later explain/events get 404 (S04-AC-40). |
 | mongot lag right after ingest | Freshly written chunks may be missing from results. This is not an error. Integration tests use the SPEC-03 visibility wait, never a sleep. |
 | `contact_chunks_vec` not yet queryable (vector stage error) | Degraded baseline response (S04-AC-36). |
-| Embedding length differs from `HCS_EMBED_DIMS` (wrong provider DB, D14) | Treated as an embedding failure, so degraded (S04-AC-36). The ingest-time guard is SPEC-02 S02-AC-29 / SPEC-03 S03-AC-12. |
+| Embedding length differs from `HCS_EMBED_DIMS` (wrong provider DB, D14) | Treated as an embedding failure, so degraded (S04-AC-36). The ingest-time dimension guard is SPEC-02 S02-AC-29 / SPEC-03 S03-AC-12. |
+| `HCS_DB` written by the other provider with the same dimensions (different `embedding_model`) | Not detectable at query time by length. Prevented at ingest by the `embedding_model` mismatch guard accepted under SPEC-02 S02-Q12 / SPEC-03 S03-Q3 (owned by those specs; no query-side criterion). |
 | Atlas unreachable for the lexical baseline | 503 service-unavailable, no partial results (S04-AC-37). |
 | Caller with an empty `visible_agent_ids` | Empty lists, no store query (S04-AC-4). |
 | Token registry file missing at `hcs serve` | Non-zero exit naming the file. The server does not start (S04-AC-43). |
 | Concurrent identical descriptive searches with a cold cache | Each may parse once. Results are identical (S04-AC-45). |
+| Parse cache holds 1024 entries and a new query parses successfully | The least-recently-used entry is evicted; a later search with the evicted key calls the chat model again (S04-AC-13). |
+| Parse fails, times out or is malformed | Nothing is cached; the next identical search calls the chat model again (S04-AC-13). |
 
 ## Untrusted-input handling
 
@@ -621,37 +625,40 @@ neither is built from text (S04-AC-7).
 
 ## [NEEDS CLARIFICATION]
 
-| # | Question | Options | Proposed default | Affects |
-|---|---|---|---|---|
-| S04-Q1 | What counts as "too few results" to trigger relaxation (DESIGN B4 gives no number)? | (a) fewer than N chunks from filtered vector retrieval; (b) fewer than N contacts after grouping and hydration; (c) zero results only | (a) with N = 10, a fixed constant matching the @10 eval cut-off | S04-AC-22 |
-| S04-Q2 | What are the response and retriever sizes? A.5 and B4 give only the vector `limit` 50 and `numCandidates` 200. | (a) results 20, possible new leads 5, lexical retriever limit 50; (b) results 10, no lead cap; (c) planner chooses | (a) | S04-AC-28 |
-| S04-Q3 | What is the `HCS_SEARCH_TIMEOUT_MS` default (A.3 gives none), and what does it bound? | (a) the whole semantic path after routing, plus the explain call: 1000 ms fake / 3000 ms openai; (b) a single value of 2000 ms; (c) only the embedding call | (a) | S04-AC-32, S04-AC-35 |
-| S04-Q4 | Which failures besides LLM/embedding (AC-9) degrade the search? | (a) a vector-store error or bad embedding degrades; a geocoder error drops the location; a lexical/hydration store error returns 503; (b) only AC-9's cases degrade and everything else is 503 | (a) | S04-AC-21, S04-AC-36, S04-AC-37 |
-| S04-Q5 | Does "query capped at `QUERY_MAX_LEN`" (A.5) mean reject or truncate? | (a) reject with 422; (b) truncate to 300 characters and continue with a notice | (a). This matches SPEC-06's 422 message and input `maxlength`. | S04-AC-11 |
-| S04-Q6 | How is a timeframe with only one bound handled? | (a) fill the missing bound with the window edge (`today` - 10 years, or `today`); (b) drop the timeframe | (a) | S04-AC-16 |
-| S04-Q7 | Are `property.type`, `intent` and `beds` applied as filters? The vector index declares `property_type` and `intent` filter fields but no `beds`, and the DESIGN B4 example filters only on location, features and date. | (a) validate and record them but apply no filter, matching the B4 example and the relaxation list; (b) apply `property_type`/`intent` as pre-filters that are never relaxed; (c) apply them and add relaxation steps | (a). The meaning still reaches the embedding through `semantic_text`. | S04-AC-14, Contracts schema table |
-| S04-Q8 | What happens to a retrieved chunk whose only links are below `HCS_LINK_CONFIDENCE_MIN`? | (a) return it as a possible new lead, without naming the weak contact; (b) hide it entirely | (a) | S04-AC-25, S04-AC-26 |
-| S04-Q10 | Which words stop a 1-3 token query from being classed `name`? B1 says "feature or location vocabulary", but then `last spring` or `condo` would route as names. | (a) feature vocabulary, property-type and intent words, gazetteer place names, and the relative-date phrase words; (b) feature and location words only, as B1 states | (a), a deliberate extension of B1 | S04-AC-8, AC-1 |
-| S04-Q11 | What gets embedded when `semantic_text` is missing or dropped, and is a malformed parse a degradation? | (a) embed the normalised query; malformed means not degraded and no filters; (b) skip the semantic retriever; (c) treat malformed as an AC-9 failure | (a), per the constitution P3 check "malformed JSON is dropped and logged" | S04-AC-15, S04-AC-17 |
-| S04-Q12 | How strict is AC-4 for `property.features`? | (a) drop unknown items one by one, and drop the field if more than 5 valid items remain; (b) drop the whole field on any bad item; (c) keep the first 5 | (a) | S04-AC-18 |
-| S04-Q13 | How is the parse cache (DESIGN B2) keyed and bounded? | (a) in-process, bounded to 1024 entries with least-recently-used eviction, keyed by (normalised query, `today`), holding only successful validated parses; (b) no cache | (a) | S04-AC-13 |
-| S04-Q14 | Does the search record store the query text (needed for explain context, but PII for name/email/phone queries)? | (a) store the normalised text for `descriptive` searches only; (b) always; (c) never, and explain from passages alone | (a) | S04-AC-38, S04-AC-30 |
-| S04-Q15 | Must explain `chunk_ids` be a subset of the evidence attached to that contact in that search? D6 requires only "re-fetched under scope, linked to contact". | (a) yes: intersect with the logged evidence ids, then apply D6; (b) no: any in-scope chunk linked to the contact | (a), which makes AC-8's "attached passages only" literal | S04-AC-30 |
-| S04-Q16 | How does explain respond when the model fails or times out, or returns no valid citation, and how long may the line be? | (a) 503 `explanation unavailable`, line capped at 300 characters; (b) 200 with a deterministic template citing the passages; (c) 200 with uncited text | (a) | S04-AC-32 |
-| S04-Q17 | What do events validate and return (A.5 gives no response)? | (a) 204; 404 unless the search is the caller's and the contact is among its results; (b) 202 and accept any `contact_id` | (a) | S04-AC-39 |
-| S04-Q19 | How does eval (SPEC-05) obtain semantic-only and lexical-only rankings? A.5 has no mode. | (a) an in-process mode selection in the query service, reached through the composition root; `semantic` bypasses the router and returns an empty degraded list on failure; every mode exposes the applied-filter trace in-process only; (b) an HTTP `mode` parameter; (c) eval re-implements the retrievers | (a), aligned with S05-Q1 and S05-Q11 | S04-AC-46, SPEC-05 |
-| S04-Q20 | What happens if the search-record write fails? | (a) return the search response and log the failure; later explain/events get 404; (b) fail the search with 503 | (a), so that lexical results do not depend on logging (P1) | S04-AC-40 |
-| S04-Q21 | UX opportunity: return the validated parsed filters ("understood as: house, pool, Mar-May 2025") so the UI can show what was applied. | (a) out of scope; (b) add an optional response member | Out of scope | Contracts |
-| S04-Q22 | UX opportunity: pagination or "load more" beyond the result cap. | (a) out of scope; (b) a cursor parameter | Out of scope | S04-AC-28 |
+None: every item was answered by the user (proposed default accepted) or settled in cross-spec
+review. See Decisions; the item IDs are kept there so existing references stay valid.
 
-### Resolved in cross-spec review
+## Decisions
 
-These items are settled by BLUEPRINT or by a contract in another spec; the IDs are kept so references stay valid.
-
-| # | Resolution |
+| ID | Decision |
 |---|---|
-| S04-Q9 | SPEC-01's gazetteer gives each entry a `precision`: street and neighbourhood are `fine`, zip and city are `coarse` (S01-AC-7). S04-AC-19 and S04-AC-20 follow that field. |
-| S04-Q18 | Closed step codes `drop_timeframe`, `widen_geohash5`, `drop_features`, in the order applied, as in SPEC-06 Contracts "Fixed UI text". |
+| S04-Q1 | Relaxation triggers when filtered vector retrieval returns fewer than 10 chunks (fixed constant, matching the @10 eval cut-off). Folded into S04-AC-22. |
+| S04-Q2 | At most 20 results and 5 possible new leads; lexical retriever limit 50; vector `numCandidates` 200 and `limit` 50. Folded into S04-AC-28. |
+| S04-Q3 | `HCS_SEARCH_TIMEOUT_MS` defaults to 1000 ms (fake) / 3000 ms (openai) and bounds the whole semantic path after routing plus the explain call. Folded into S04-AC-32, S04-AC-35 and Contracts settings. |
+| S04-Q4 | A vector-store error or a bad embedding degrades the search; a geocoder error drops the location; a lexical or hydration store error returns 503. Folded into S04-AC-21, S04-AC-36, S04-AC-37. |
+| S04-Q5 | A query longer than `HCS_QUERY_MAX_LEN` is rejected with 422, never truncated. Folded into S04-AC-11. |
+| S04-Q6 | A timeframe with one bound gets the missing bound filled with the window edge (`today` - 10 years, or `today`). Folded into S04-AC-16. |
+| S04-Q7 | `property.type`, `property.beds` and `intent` are validated and recorded but applied as no filter. Folded into the Contracts schema table and S04-AC-14. |
+| S04-Q8 | A chunk whose only links are below `HCS_LINK_CONFIDENCE_MIN` is returned as a possible new lead without naming the weak contact. Folded into S04-AC-25, S04-AC-26. |
+| S04-Q9 | Resolved in cross-spec review: SPEC-01's gazetteer `precision` field (`fine` for street and neighbourhood, `coarse` for zip and city, S01-AC-7) drives S04-AC-19 and S04-AC-20. |
+| S04-Q10 | The router exclusion vocabulary is the feature vocabulary, property-type and intent words, gazetteer place names and the relative-date phrase words (a deliberate extension of B1). Folded into S04-AC-8. |
+| S04-Q11 | When `semantic_text` is missing or dropped the normalised query is embedded; a malformed parse is not a degradation and yields no filters. Folded into S04-AC-15, S04-AC-17. |
+| S04-Q12 | Unknown `property.features` items are dropped one by one; the field is dropped if more than 5 valid items remain. Folded into S04-AC-18. |
+| S04-Q13 | Parse cache is in-process, keyed by (normalised query, `today`), holds only successful validated parses, bounded to 1024 entries with least-recently-used eviction. Folded into S04-AC-13. |
+| S04-Q14 | The search record stores the normalised query text for `descriptive` searches only (confirmed by the user). Folded into S04-AC-38 and the `search_log` contract. |
+| S04-Q15 | Explain `chunk_ids` are intersected with the evidence logged for that contact in that search, then D6 applies. Folded into S04-AC-30. |
+| S04-Q16 | Explain responds 503 `explanation unavailable` on model failure, timeout or no valid citation; the line is capped at 300 characters. Folded into S04-AC-32. |
+| S04-Q17 | Events return 204; 404 unless the search is the caller's and the contact is among its results; 422 for a bad `type` or extra members. Folded into S04-AC-39. |
+| S04-Q18 | Resolved in cross-spec review: closed step codes `drop_timeframe`, `widen_geohash5`, `drop_features`, in the order applied, as in SPEC-06 Contracts "Fixed UI text". |
+| S04-Q19 | Eval reaches an in-process mode selection (`lexical`, `semantic`, `hybrid`) through the composition root; `semantic` bypasses the router and returns an empty degraded list on failure; every mode exposes the applied-filter trace in-process only. Folded into S04-AC-46 and Contracts "Eval-facing modes". |
+| S04-Q20 | If the search-record write fails, the search response is still returned and the failure logged; later explain and events get 404. Folded into S04-AC-40. |
+| S04-Q21 | Out of scope: returning the validated parsed filters for display. Recorded in Non-goals. |
+| S04-Q22 | Out of scope: pagination or "load more" beyond the result cap. Recorded in Non-goals. |
+
+Cross-spec decisions noted here (owned elsewhere, no new criterion in this spec): chunk
+visibility is the source row owner only and linking never widens it (SPEC-02), which S04-AC-6
+relies on; the `embedding_model` mismatch guard at ingest (SPEC-02 S02-Q12 / SPEC-03 S03-Q3);
+the eval gate on recall@10, MRR and nDCG@10 (SPEC-05), which consumes S04-AC-46.
 
 ## Traceability
 
@@ -749,7 +756,7 @@ recipes need `docker compose up -d --wait`, then `hcs synth --seed 42`,
 | S04-AC-10 | `uv run pytest -q -k test_s04_ac10_`: with no name fragment and no fine point, the lexical spy records no call and all `lexical_rank` members are absent. |
 | S04-AC-11 | `uv run pytest -q -k test_s04_ac11_`: 301 characters gets 422, 300 gets 200, whitespace-only gets 422; no spy calls. |
 | S04-AC-12 | `uv run pytest -q -k test_s04_ac12_`: one hybrid search with three relaxations records parse ≤ 1, embed = 1, explain = 0, vector = 4. |
-| S04-AC-13 | `uv run pytest -q -k test_s04_ac13_`: the same descriptive query twice gives one parse call; a different `HCS_TODAY` gives a second call. |
+| S04-AC-13 | `uv run pytest -q -k test_s04_ac13_`: the same descriptive query twice gives one parse call; a different `HCS_TODAY` gives a second call; after 1025 distinct successful parses the first key is evicted and calls the model again; a scripted parse exception is not cached. |
 | S04-AC-14 | `uv run pytest -q -k test_s04_ac14_`: a bad `intent` with a valid `features` keeps `features`; the log record holds `field` and `reason` but not the value. |
 | S04-AC-15 | `uv run pytest -q -k test_s04_ac15_`: scripted outputs `"oops"`, `[1,2]` and invalid JSON give one `malformed` log record, `degraded` false, and an embed call with the normalised query. |
 | S04-AC-16 | `uv run pytest -q -k test_s04_ac16_`: with `today` 2026-06-01, a timeframe to 2027-01-01 clamps `to` to 2026-06-01; from 2010 to 2012 is dropped; only `from` 2025-03-01 gives `to` 2026-06-01; `today` 2028-02-29 gives a lower bound of 2018-02-28. |

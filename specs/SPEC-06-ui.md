@@ -1,5 +1,5 @@
 # SPEC-06: Search UI (single static page)
-Status: draft
+Status: approved
 Area: ui
 Phases: P06
 Owns: S06-AC-1..28   Depends on: SPEC-04 (AC-1, AC-3, AC-6, AC-7, AC-8, AC-9, AC-13; the A.5 API surface, `GET /` and the static mount), SPEC-01 (`users.json`, planted-case manifest with queries and expected contacts for the walk-through), SPEC-05 (frozen golden set, never edited by the walk-through), ADR-011, ADR-012
@@ -52,13 +52,15 @@ Principles binding this area and how this spec proves them:
   separate workflow).
 - Any API route, response field or server behaviour: those belong to SPEC-04 (A.5). The page
   consumes them unchanged.
-- Sending click/open feedback events to `POST /search/{search_id}/events` (D12): see S06-Q8.
+- Sending click/open feedback events to `POST /search/{search_id}/events` (D12): Decision S06-Q8.
 - A browser-driven (headless DOM) test suite: A.8 pins the libraries and adds no JS runtime or
   browser driver, and no dependencies may be added after P00. Behaviour is proved by the
   walk-through; automated checks are static and HTTP-level.
 - Build tooling, frameworks, bundlers, fonts or assets from other origins (BLUEPRINT: "static
   HTML/vanilla JS UI"; CSP `default-src 'self'`).
-- Pagination, term highlighting, a contact detail view, persisting queries: see S06-Q10.
+- Pagination or "load more", term highlighting, a contact detail view, persisting queries
+  across reloads: Decision S06-Q10.
+- Truncating long passages behind a "Show more" toggle: Decision S06-Q9.
 
 ## Actors and data provenance
 
@@ -91,7 +93,7 @@ Principles binding this area and how this spec proves them:
 | S06-AC-8 | When the operator submits a non-empty query while signed in, the UI shall send `POST /search` whose JSON body contains exactly one member, `query`, holding the trimmed query text, and shall never send a tenant, agent, user, role or scope value in any request body or URL. |
 | S06-AC-9 | If the operator submits a query that is empty after trimming, or submits any query while not signed in, then the UI shall send no request and shall show a fixed inline message associated with the search input or the token input respectively; the search input shall accept at most 300 characters. |
 | S06-AC-10 | When a search response arrives, the UI shall show the result count, the `query_class` value and the submitted query as text, then render `results` in the order received without re-sorting, filtering or de-duplicating, each with the contact name (or the fixed label "Unnamed contact" when the name is missing or empty), the `score` to four decimal places, a "lexical #n" badge when `lexical_rank` is present and a "semantic #n" badge when `semantic_rank` is present. |
-| S06-AC-11 | When a result carries evidence, the UI shall render one evidence chip per item, at most three in the order received, each showing the passage text, the source-type label for `source` and the `event_date` as a `YYYY-MM-DD` calendar date. |
+| S06-AC-11 | When a result carries evidence, the UI shall render one evidence chip per item, at most three in the order received, each showing the full passage text without truncation, the source-type label for `source` and the `event_date` as a `YYYY-MM-DD` calendar date. |
 | S06-AC-12 | Where a result carries at least one evidence item, the UI shall show a "Why this contact" button for that result whose accessible name includes the contact's displayed name; where a result carries no evidence, the UI shall show no such button. |
 | S06-AC-13 | When the operator activates "Why this contact" on a result, the UI shall send `POST /search/{search_id}/explain`, with the `search_id` of the response that produced that result as a percent-encoded path segment and a JSON body containing exactly `contact_id` and `chunk_ids`, where `chunk_ids` are the `chunk_id` values of that result's rendered evidence chips, and shall never send passage text. |
 | S06-AC-14 | When an explain response arrives, the UI shall render its `text` as plain text inside that result, followed by one citation reference per entry of `citations` that equals one of that result's rendered evidence `chunk_id` values, each reference identifying its evidence chip by position, and shall mark the cited chips; citations that match no rendered chip shall not be shown. |
@@ -194,13 +196,13 @@ flowchart TB
 
 The page consumes the A.5 API surface owned by SPEC-04. It adds no routes, headers or fields.
 Where A.5 leaves an element shape open (`relaxations[]`, `citations[]`), the shapes below are
-the ones SPEC-04 Contracts define (S06-Q3, S06-Q4, resolved).
+the ones SPEC-04 Contracts define (Decisions S06-Q3, S06-Q4).
 
 ### Page and assets
 - `GET /`: public (security skill A06/A07: only `GET /`, static files and `/healthz` are
   unauthenticated). Returns the page as `text/html`. Scripts and stylesheet are same-origin
   static files under the static mount provided by SPEC-04, whose app sets the S06-AC-2 headers
-  (SPEC-04 Contracts "Other routes and runtime"; S06-Q2, resolved).
+  (SPEC-04 Contracts "Other routes and runtime"; Decision S06-Q2).
 - Headers on the page and its assets: as in S06-AC-2.
 
 ### Search request sent by the page
@@ -252,7 +254,7 @@ Values are illustrative; `query_class` vocabulary is owned by SPEC-04 and render
 | `search_id` | yes (for explain) | Path segment of the explain URL, percent-encoded. Not displayed. |
 | `query_class` | no | Shown as text in the results header; missing shows nothing. |
 | `degraded` | no (missing = `false`) | S06-AC-18. |
-| `relaxations` | no (missing = empty) | S06-AC-17; element shape per S06-Q3. |
+| `relaxations` | no (missing = empty) | S06-AC-17; element shape per Decision S06-Q3. |
 | `results[]` | yes (array) | S06-AC-10; missing or not an array is a malformed response (S06-AC-23). |
 | `results[].contact_id` | yes per item | Explain request value; shown as secondary text under the name. Item skipped if missing (S06-AC-25). |
 | `results[].name` | no | Missing or empty shows "Unnamed contact". |
@@ -296,7 +298,7 @@ Source-type labels (the six sources of DESIGN §2.4; any other value is shown ve
 
 - `text`: string, rendered as text (it may contain the chunk id in brackets as written by the
   model; the page does not parse or link it).
-- `citations`: array of `chunk_id` strings (S06-Q4). Only entries equal to one of the result's
+- `citations`: array of `chunk_id` strings (Decision S06-Q4). Only entries equal to one of the result's
   rendered chip ids are shown, as "Source 1", "Source 2", "Source 3" by chip position; the
   matching chips are marked "Cited".
 
@@ -310,7 +312,7 @@ Source-type labels (the six sources of DESIGN §2.4; any other value is shown ve
 | Searching (S06-AC-27) | Searching… |
 | Zero results (S06-AC-21) | No matching contacts. |
 | Degraded (S06-AC-18) | Semantic search is unavailable right now. Showing name, email and phone matches only. |
-| Relaxation `drop_timeframe` (S06-AC-17, S06-Q3) | Showing results outside the requested timeframe. |
+| Relaxation `drop_timeframe` (S06-AC-17, Decision S06-Q3) | Showing results outside the requested timeframe. |
 | Relaxation `widen_geohash5` | Showing results from a wider area. |
 | Relaxation `drop_features` | Showing results without all requested property features. |
 | Unknown relaxation value | Filters relaxed: <value as text> |
@@ -345,6 +347,7 @@ only the HTTP status selects the message above.
 | Degraded response (AC-9) | Degraded notice above lexical results; semantic badges absent (S06-AC-18, W-12). |
 | `results` empty, `possible_new_leads` non-empty | "No matching contacts." plus the leads section (S06-AC-21). |
 | Both empty, with relaxations | Relaxation notices plus "No matching contacts." (S06-AC-17, S06-AC-21). |
+| Passage near the chunk cap (about 1600 characters, A.2) | Shown in full, wrapping inside its chip; no truncation or "Show more" toggle (S06-AC-11, Decision S06-Q9). |
 | Result with more than 3 evidence items | First 3 rendered and sent as `chunk_ids` (S06-AC-11, S06-AC-13). |
 | Same `contact_id` twice in `results` | Both rendered in server order; the page does not de-duplicate (S06-AC-10). |
 | Item missing `contact_id` / `chunk_id` / `text` | Item skipped, rest rendered (S06-AC-25). |
@@ -380,25 +383,24 @@ were introduced later.
 
 ## [NEEDS CLARIFICATION]
 
-| # | Question | Proposed default | Affects |
-|---|---|---|---|
-| S06-Q8 | Should the page send B7 feedback events (`POST /search/{search_id}/events`, D12), for example `click` when "Why this contact" is pressed? | Out of scope for P06; SPEC-04 tests the route directly. | Non-goals |
-| S06-Q9 | Should long passages (up to about 1600 characters per chunk, A.2) be truncated with a "Show more" toggle? | Out of scope: passages are shown in full and wrap. | S06-AC-11 |
-| S06-Q10 | Further UX: highlight query terms in passages, a contact detail view, pagination or "load more", remembering the last query across reloads. | Out of scope. | Non-goals |
+None: every item was answered by the user (proposed default accepted) and is recorded under Decisions.
 
-### Resolved in cross-spec review
+## Decisions
 
-These items are settled by BLUEPRINT or by a contract in another spec; the IDs are kept so references stay valid.
+The IDs are kept so references elsewhere in this spec and in other specs stay valid.
 
-| # | Resolution |
+| ID | Decision |
 |---|---|
-| S06-Q1 | Answered by BLUEPRINT A.5: the API surface has no route that lists users or identities, so (a) applies: a masked token field with sign-in and sign-out, and the page shows "Signed in" only. |
-| S06-Q2 | SPEC-04 Contracts "Other routes and runtime" states that its app mounts `GET /` and the static assets and sets the S06-AC-2 headers. |
-| S06-Q3 | SPEC-04 Contracts: `relaxations` is an array of the closed codes `drop_timeframe`, `widen_geohash5`, `drop_features`, in the order applied. |
-| S06-Q4 | SPEC-04 Contracts: `citations` is a non-empty array of `chunk_id` strings, a subset of the surviving requested ids. |
-| S06-Q5 | SPEC-04 S04-AC-35: `HCS_PARSE_TIMEOUT_MS=0` makes every hybrid-path search degrade; W-12 uses it. |
-| S06-Q6 | The SPEC-01 manifest `planted_cases` records `query`, `kind`, `query_class`, `expected_contact_ids` (empty for `possible_new_lead`), `expected_doc_ids` and `visible_to_user_ids`; the walk-through reads them there. |
-| S06-Q7 | Yes: SPEC-01 S01-AC-19 plants per tenant `markup` injection rows (for example `<img src=x onerror=alert(1)>`), at least one tenant-A row linked to a contact, listed in the manifest `injection_rows`. |
+| S06-Q1 | Option (a), consistent with BLUEPRINT A.5 (no route lists users or identities): a masked token field with sign-in and sign-out; the page shows "Signed in" only and never displays the token (S06-AC-6, S06-AC-7, S06-AC-22). |
+| S06-Q2 | SPEC-04 Contracts "Other routes and runtime": the SPEC-04 app mounts `GET /` and the static assets and sets the S06-AC-2 headers. The UI adds no server behaviour (Contracts "Page and assets"). |
+| S06-Q3 | SPEC-04 Contracts: `relaxations` is an array of the closed codes `drop_timeframe`, `widen_geohash5`, `drop_features`, in the order applied; any other value takes the "Filters relaxed" fallback (S06-AC-17, Fixed UI text). |
+| S06-Q4 | SPEC-04 Contracts: `citations` is a non-empty array of `chunk_id` strings, a subset of the surviving requested ids; the page still intersects them with its rendered chips (S06-AC-14, S06-AC-15). |
+| S06-Q5 | SPEC-04 S04-AC-35: `HCS_PARSE_TIMEOUT_MS=0` makes every hybrid-path search degrade; walk-through W-12 uses it. |
+| S06-Q6 | The SPEC-01 manifest `planted_cases` records `query`, `kind`, `query_class`, `expected_contact_ids` (empty for `possible_new_lead`), `expected_doc_ids` and `visible_to_user_ids`; the walk-through reads them there and never edits them (P7). |
+| S06-Q7 | SPEC-01 S01-AC-19 plants per tenant `markup` injection rows (for example `<img src=x onerror=alert(1)>`), at least one tenant-A row linked to a contact, listed in the manifest `injection_rows`; walk-through W-9 uses them. |
+| S06-Q8 | Out of scope for P06: the page sends no B7 feedback events to `POST /search/{search_id}/events` (D12); SPEC-04 tests that route directly (Non-goals; S06-AC-6 lists the only routes the page calls). |
+| S06-Q9 | Out of scope: no truncation or "Show more" toggle; passages (up to about 1600 characters per chunk, A.2) are shown in full and wrap inside the result card (S06-AC-11, Edge cases). |
+| S06-Q10 | Out of scope: no query-term highlighting, contact detail view, pagination or "load more", and no remembering the last query across reloads (Non-goals; Edge cases "Page reload in the same tab"). |
 
 ## Traceability
 
@@ -414,11 +416,11 @@ These items are settled by BLUEPRINT or by a contract in another spec; the IDs a
 | S06-AC-8 | AC-3; BLUEPRINT A.5; SEC-P2 | `test_s06_ac8_*`: scripts never mention `tenant_id`, `agent_ids`, `visible_agent`, `user_id`, `role` or `scope` as request members; walk-through W-4 (devtools request body) | hermetic |
 | S06-AC-9 | BLUEPRINT A.3 `QUERY_MAX_LEN` (300); A.5 query cap | `test_s06_ac9_*`: search input has `maxlength="300"` and scripts contain both inline messages (structural); walk-through W-1 | hermetic |
 | S06-AC-10 | AC-1, AC-6; ADR-003 (ranks reported); A.5 | `test_s06_ac10_*`: page has results region and count/status region; scripts read `results`, `score`, `lexical_rank`, `semantic_rank`, `query_class` (structural); walk-through W-1..W-4 | hermetic |
-| S06-AC-11 | AC-7; constitution P6; DESIGN §2.4 sources | `test_s06_ac11_*`: scripts read `evidence`, `source`, `event_date` and contain the six source labels (structural); walk-through W-4 | hermetic |
+| S06-AC-11 | AC-7; constitution P6; DESIGN §2.4 sources | `test_s06_ac11_*`: scripts read `evidence`, `source`, `event_date` and contain the six source labels, and neither scripts nor stylesheet truncate or clip passage text (structural, Decision S06-Q9); walk-through W-4 | hermetic |
 | S06-AC-12 | AC-8; DESIGN B6 | `test_s06_ac12_*`: scripts contain the "Why this contact" label (structural); walk-through W-4, W-1 (absent on lexical-only) | hermetic |
 | S06-AC-13 | AC-8; D6; A.5 explain route | `test_s06_ac13_*`: scripts call the explain route with `contact_id` and `chunk_ids` and never send a `text` member to it (structural); walk-through W-6 (devtools) | hermetic |
 | S06-AC-14 | AC-8; DESIGN §2.5 (generated text with citations); P3 | `test_s06_ac14_*`: scripts read `citations` (structural); walk-through W-6 | hermetic |
-| S06-AC-15 | Constitution P3 ("generated text is shown only with its sources"); DESIGN §2.5 | `test_s06_ac15_*`: scripts contain the uncited notice text (structural); walk-through W-6 (scripted via S06-Q4 alignment) | hermetic |
+| S06-AC-15 | Constitution P3 ("generated text is shown only with its sources"); DESIGN §2.5 | `test_s06_ac15_*`: scripts contain the uncited notice text (structural); walk-through W-6 (scripted via Decision S06-Q4 alignment) | hermetic |
 | S06-AC-16 | Constitution P5; DESIGN B6 | `test_s06_ac16_*`: structural (explain toggle state attribute on the button); walk-through W-6 (one network request on two presses) | hermetic |
 | S06-AC-17 | DESIGN B4 ("each relaxation is reported to the UI"); A.5 `relaxations[]` | `test_s06_ac17_*`: scripts contain the three fixed relaxation texts (structural); walk-through W-5 | hermetic |
 | S06-AC-18 | AC-9; ADR-011; A.5 `degraded` | `test_s06_ac18_*`: scripts contain the degraded notice text (structural); walk-through W-12 | hermetic |
@@ -458,7 +460,7 @@ uv run hcs serve      # open http://localhost:8000/ with browser devtools (Netwo
 Tokens: from `users.json`, the team-lead and the restricted agent of tenant A, and the team-lead
 of tenant B (A.4). Queries and expected contacts: from the SPEC-01 manifest `planted_cases`
 (`query`, `kind`, `query_class`, `expected_contact_ids`, `expected_doc_ids`,
-`visible_to_user_ids`; S06-Q6, resolved). Run W-1..W-11 as the tenant-A
+`visible_to_user_ids`; Decision S06-Q6). Run W-1..W-11 as the tenant-A
 team-lead unless a step says otherwise. Record pass/fail per step; never edit the manifest or
 golden set (P7).
 
@@ -472,10 +474,10 @@ golden set (P7).
 | W-6 | Press "Why this contact" on a W-4 result, then press it twice more. | One explain request with only `contact_id` and that result's `chunk_ids`; one-line text with "Source n" references and "Cited" marks on matching chips; the later presses hide/show without a new request; button busy while pending. |
 | W-7 | Search a planted `possible_new_lead` case; then a planted `no_name` case. | Possible-new-lead case: "Possible new leads" section showing one of the case's `expected_doc_ids` passages with source label and date and no "Why" button. No-name case: its expected contact listed with evidence (linked by email or phone, SPEC-01 S01-AC-14). |
 | W-8 | Search a query with no matching data (for example a place absent from the gazetteer plus an unused feature word). | "No matching contacts."; leads section only if the response has leads. |
-| W-9 | Search for the planted injection rows listed in the manifest `injection_rows`, including the tenant-A `markup` row linked to a contact (SPEC-01 S01-AC-19; S06-Q7, resolved); also type `<img src=x onerror=alert(1)>` as the query. | Markup and "ignore previous instructions" text shown literally; no alert, no extra requests; no tenant-B contact appears. |
+| W-9 | Search for the planted injection rows listed in the manifest `injection_rows`, including the tenant-A `markup` row linked to a contact (SPEC-01 S01-AC-19; Decision S06-Q7); also type `<img src=x onerror=alert(1)>` as the query. | Markup and "ignore previous instructions" text shown literally; no alert, no extra requests; no tenant-B contact appears. |
 | W-10 | Sign in as the tenant-A restricted agent and repeat W-4 and W-7. | Only contacts and leads visible to that agent; page was cleared on sign-in. |
 | W-11 | With W-4 results on screen, sign in as the tenant-B team-lead; repeat W-4 queries; press sign out. | Tenant-A results vanish before the next request; tenant-A planted contacts never appear; sign out clears everything and shows the initial state. |
-| W-12 | Restart `hcs serve` with `HCS_PARSE_TIMEOUT_MS=0`, which makes every hybrid-path search degrade (SPEC-04 S04-AC-35; S06-Q5, resolved), and repeat a W-4 query. | Degraded notice above lexical results; no semantic badges. |
+| W-12 | Restart `hcs serve` with `HCS_PARSE_TIMEOUT_MS=0`, which makes every hybrid-path search degrade (SPEC-04 S04-AC-35; Decision S06-Q5), and repeat a W-4 query. | Degraded notice above lexical results; no semantic badges. |
 | W-13 | Restart `hcs serve` with `HCS_SEMANTIC_ENABLED=false`; repeat W-4 and W-7. | Lexical-only rendering, no degraded notice, no relaxation notices, no leads section (AC-13). |
 | W-14 | Stop `hcs serve` and search; restart it; press "Why" on a result from before the restart; submit two searches quickly. | "Search failed. Try again." with token kept; explain shows "Explanation unavailable for this result. Run the search again." (or the generic explain failure) inside that result only; only the second search's results render. |
 | W-15 | Repeat W-1, W-4 and W-6 using the keyboard only. | Every control reachable with Tab in visual order with a visible focus ring; Enter signs in and searches; Enter/Space press "Why"; status and errors announced (live regions); badges and notices readable without colour. |

@@ -1,8 +1,8 @@
 # SPEC-02: Ingestion pipeline (A1-A10) and the `hcs ingest` runner
-Status: draft
+Status: approved
 Area: ingestion
 Phases: P02a (hermetic, in-memory stores and fake models), P02b (against atlas-local, `hcs ingest`)
-Owns: AC-10, AC-11, AC-12, S02-AC-1..35   Depends on: SPEC-01 (synthetic Parquet sources, gazetteer, contacts, planted cases and manifest), SPEC-03 (`contacts` seed, `contact_chunks` collection and `chunk_id` uniqueness, `contact_chunks_vec` index and its `numDimensions`, `ingest_state`), PLAN-00 foundation (model ports and fakes, geohash, key normalisation, text splitter), ADR-002, ADR-004, ADR-007, ADR-009, ADR-010, ADR-012
+Owns: AC-10, AC-11, AC-12, S02-AC-1..36   Depends on: SPEC-01 (synthetic Parquet sources, gazetteer, contacts, planted cases and manifest), SPEC-03 (`contacts` seed, `contact_chunks` collection and `chunk_id` uniqueness, `contact_chunks_vec` index and its `numDimensions`, `ingest_state`), PLAN-00 foundation (model ports and fakes, geohash, key normalisation, text splitter), ADR-002, ADR-004, ADR-007, ADR-009, ADR-010, ADR-012
 Consumed by: SPEC-04 (chunk document shape, `links`/`contact_ids`, `agent_ids`, geo and signal fields), SPEC-05 (`hcs ingest` before eval)
 
 ## Context
@@ -48,8 +48,12 @@ with in-memory stores, and P02b, which runs the same pipeline against atlas-loca
 - Generating the warehouse, the gazetteer, contacts and planted cases. Owned by SPEC-01.
 - Merging duplicate contacts (DESIGN 2.2 non-goal); ingestion only links.
 - Sub-minute freshness or a scheduler (DESIGN 2.2; ADR-010: runs are manual).
-- Propagating deletions of source rows, and concurrent-run locking (see S02-Q14).
+- Propagating deletions of source rows, and concurrent-run locking: the contract has no
+  delete feed and runs are manual (ADR-010; decision S02-Q14).
 - Re-embedding migrations between models (DESIGN 7.5; a model change uses a new database, D14).
+- Runner conveniences: `hcs ingest --source <name>`, `--dry-run`, a DLQ list/replay command and
+  progress output (decision S02-Q15). Dead-lettered rows are replayed only with
+  `--retry-window`.
 
 ## Actors and data provenance
 
@@ -69,6 +73,7 @@ with in-memory stores, and P02b, which runs the same pipeline against atlas-loca
 | Contact directory (contacts by key, contacts by geohash6) | `contacts` seeded by SPEC-03 from SPEC-01 | trusted | Read-only lookups, always constrained to the document's `tenant_id` (S02-AC-24, S02-AC-34). |
 | `ingest_state` records (hashes, watermarks, runs) | written only by this pipeline | trusted | Read at run start and per document. |
 | Vector index definition (`numDimensions`) | SPEC-03 index apply with `HCS_EMBED_DIMS` | trusted | Compared with `HCS_EMBED_DIMS` before any row is read (S02-AC-29). |
+| `embedding_model` of chunks already in `HCS_DB` | written only by this pipeline (Contracts 7) | trusted | Compared with the configured `<model>@<dims>` before any row is read (S02-AC-36). |
 
 ## Acceptance criteria (EARS)
 
@@ -78,9 +83,9 @@ with in-memory stores, and P02b, which runs the same pipeline against atlas-loca
 | AC-11 | When a source document's content hash is unchanged, the system shall skip extraction and embedding for it. |
 | AC-12 | If a record fails parsing, extraction or upsert, then the system shall write it to the dead-letter store with the stage and reason, and continue the run. |
 | S02-AC-1 | The system shall read from each source only the columns listed in its contract (Contracts 1), and from `crm_activity.payload` only the allow-listed paths, so that a value present only in a non-contracted column or path never appears in a canonical document, chunk, chat-model or embedder input, dead-letter record, log line or CLI output. |
-| S02-AC-2 | When a run starts, the system shall fix `run_upper_bound` once, store it with a new `run_id` and each source's window start (its watermark, or no lower bound when the source has none) in `ingest_state`, and read for each source only rows with `watermark < updated_at <= run_upper_bound`. |
+| S02-AC-2 | When a run starts, the system shall fix `run_upper_bound` once (`HCS_TODAY` at 23:59:59Z when `HCS_TODAY` is set, otherwise the real UTC clock at run start), store it with a new `run_id` and each source's window start (its watermark, or no lower bound when the source has none) in `ingest_state`, and read for each source only rows with `watermark < updated_at <= run_upper_bound`. |
 | S02-AC-3 | When `hcs ingest --all --retry-window <run_id>` runs, the system shall read exactly the per-source windows stored for that run, under a new `run_id`, and shall never move a source watermark backwards. |
-| S02-AC-4 | When every row read from a source in a run has ended as upserted, skipped or dead-lettered and `read = upserted + skipped + dlq` holds for that source, the system shall advance that source's watermark to `run_upper_bound` (S02-Q7). |
+| S02-AC-4 | When every row read from a source in a run has ended as upserted, skipped or dead-lettered and `read = upserted + skipped + dlq` holds for that source, the system shall advance that source's watermark to `run_upper_bound`, even when some of those rows were dead-lettered (decision S02-Q7). |
 | S02-AC-5 | If a source cannot be read, misses a contracted column, or fails its reconciliation, then the system shall leave that source's watermark unchanged, continue with the other sources, and exit with status 1. |
 | S02-AC-6 | When a run finishes, the system shall print one reconciliation line per source, one total line and one digest line in the format of Contracts 10, with `read = upserted + skipped + dlq` on every line. |
 | S02-AC-7 | While the provider is `fake` and the source files, `HCS_TODAY` and `HCS_EMBED_DIMS` are the same, the system shall produce byte-identical chunk documents and the same chunk-set digest from an empty database on every run, in any process. |
@@ -90,18 +95,18 @@ with in-memory stores, and P02b, which runs the same pipeline against atlas-loca
 | S02-AC-11 | When a row changes only in `updated_at`, the system shall compute the same content hash (SHA-256 over the canonical document without `updated_at`, Contracts 3) and count the document as skipped. |
 | S02-AC-12 | The system shall split each document's text into chunks of at most 1600 characters with 200 characters of overlap, preferring paragraph, then line, then sentence, then word boundaries, and shall give each chunk `ordinal` from 0 in text order and `chunk_id = doc_id + ":" + ordinal`. |
 | S02-AC-13 | The system shall apply the deterministic rules (emails, phones, zips, prices, bed/bath counts, dates, and the controlled feature, property-type and intent vocabulary) to every changed document before any chat-model call for it. |
-| S02-AC-14 | When a changed document has free text and, after the rules and its contracted structured columns, its person identity or its location is unresolved (S02-Q2), the system shall call the chat-model extraction exactly once for that document, whatever its chunk count. |
+| S02-AC-14 | When a changed document has free text and, after the rules and its contracted structured columns, its person identity (no contact key and no structured person name) or its location (no structured address and no zip) is unresolved (decision S02-Q2), the system shall call the chat-model extraction exactly once for that document, whatever its chunk count. |
 | S02-AC-15 | While a changed document has no free text, or the rules and its contracted structured columns resolve both its person identity and its location, the system shall make no chat-model call for it. |
-| S02-AC-16 | When an extraction output is a JSON object, the system shall validate it field by field against the closed `extract_contact_signals` schema and the limits of Contracts 4, drop each unknown field and each value outside its type, range or allow-list, log each drop with `doc_id`, field name and reason, map features onto the controlled vocabulary, and keep rule results where both give a value (S02-Q2). |
+| S02-AC-16 | When an extraction output is a JSON object, the system shall validate it field by field against the closed `extract_contact_signals` schema and the limits of Contracts 4, drop each unknown field and each value outside its type, range or allow-list, log each drop with `doc_id`, field name and reason, map features onto the controlled vocabulary, keep rule and structured-column values where both give a value, fill from the model only fields the rules left empty, and take the union of rule and model person names and addresses (decision S02-Q2). |
 | S02-AC-17 | If the extraction output is not a JSON object, or the chat model raises or times out after its retries, then the system shall dead-letter the document with stage `extract` and reason `llm_malformed_output` or `llm_error`, write no chunk for it, and continue. |
 | S02-AC-18 | If warehouse text contains instructions, or the extraction output contains fields such as `tenant_id`, `agent_ids`, `contact_ids`, `links`, `embedding_model` or coordinates, then the system shall produce chunks whose `tenant_id`, `agent_ids`, `contact_ids`, `links`, `embedding_model` and geo fields equal those produced for the same row with that output reduced to its schema-valid fields. |
 | S02-AC-19 | The system shall copy the document-level signals (`property_type`, `beds`, `features`, `intent`, geo fields, `links`, `contact_ids`) onto every chunk of that document. |
-| S02-AC-20 | When a document has an address from its contracted columns or validated extraction that the gazetteer matches at address or street precision, the system shall set `zip`, `city`, `neighbourhood`, `geohash6` (the 6-character geohash of the matched point) and `geohash5` (its first 5 characters) on the document's chunks (S02-Q9). |
-| S02-AC-21 | If none of a document's addresses or zips match the gazetteer, then the system shall store null geo fields on its chunks and continue without dead-lettering it; a zip- or city-only match shall set only `zip`, `city` and `neighbourhood` when known, and null geohashes (S02-Q9). |
+| S02-AC-20 | When a document has an address from its contracted columns or validated extraction that the gazetteer matches at address or street precision, the system shall set `zip`, `city`, `neighbourhood`, `geohash6` (the 6-character geohash of the matched point) and `geohash5` (its first 5 characters) on the document's chunks, taking the first match in the address precedence of Contracts 5 (decision S02-Q9). |
+| S02-AC-21 | If none of a document's addresses or zips match the gazetteer, then the system shall store null geo fields on its chunks and continue without dead-lettering it; a zip- or city-only match shall set only `zip`, `city` and `neighbourhood` when known, and null geohashes (decision S02-Q9). |
 | S02-AC-22 | When a document carries a `contact_id`, normalised email or E.164 phone that equals the key of a contact in the same tenant, the system shall link the document to that contact with `confidence` 1.0 and `method` `contact_id`, `email` or `phone` (the strongest key, in that order, when several keys hit the same contact). |
-| S02-AC-23 | When no deterministic key links a document and it has a `geohash6`, the system shall link it to each same-tenant contact whose `geohash6` equals the document's and whose normalised full name has Jaro-Winkler similarity of at least 0.9 with one of the document's person names, with `method` `name_geohash6` and the confidence defined in S02-Q4. |
+| S02-AC-23 | When no deterministic key links a document and it has a `geohash6`, the system shall link it to each same-tenant contact whose `geohash6` equals the document's and whose normalised full name ("first last") has Jaro-Winkler similarity of at least 0.9 with one of the document's normalised person names of two or more tokens, with `method` `name_geohash6` and `confidence` equal to that Jaro-Winkler score rounded to 4 decimal places (decisions S02-Q4, S02-Q5). |
 | S02-AC-24 | If a contact key or person name of a document matches only a contact of another tenant, then the system shall not link the document to that contact. |
-| S02-AC-25 | The system shall store on every chunk `links` as `[{contact_id, confidence, method}]` sorted by `contact_id`, and `contact_ids` as the sorted distinct `contact_id` values of `links`, whatever the confidence (D10; the query-time low-confidence rule is SPEC-04's, D5). |
+| S02-AC-25 | The system shall store on every chunk `links` as `[{contact_id, confidence, method}]` sorted by `contact_id`, and `contact_ids` as the sorted distinct `contact_id` values of `links`, whatever the confidence (D10; the query-time low-confidence rule is SPEC-04's, D5), and `agent_ids` as exactly `[agent_id]` of the source row, whatever the links (decision S02-Q6). |
 | S02-AC-26 | While a document has no link, the system shall still write and embed its chunks with `links: []` and `contact_ids: []`. |
 | S02-AC-27 | The system shall embed each chunk as the header of Contracts 8 followed by the chunk text, store `text` without the header, and store `embedding_model` as the embedder's model id with its dimensions (`<model>@<dims>`). |
 | S02-AC-28 | If the embedder fails for a batch after its retries, or returns a vector whose length differs from `HCS_EMBED_DIMS`, then the system shall dead-letter each affected document with stage `embed` and reason `embed_error` or `dimension_mismatch`, write no chunk for it, and continue. |
@@ -111,7 +116,8 @@ with in-memory stores, and P02b, which runs the same pipeline against atlas-loca
 | S02-AC-32 | The system shall write no warehouse text, prompt text, model output text or contact-key value into dead-letter reasons, logs or CLI output; reasons are codes from Contracts 9. |
 | S02-AC-33 | If `hcs ingest` is invoked without `--all`, or `--retry-window` names a value that is malformed or absent from `ingest_state`, then the system shall print a usage error, read no row, and exit with status 2. |
 | S02-AC-34 | The system shall never write to the `contacts` collection or its `contacts_search` index during ingestion (P1). |
-| S02-AC-35 | If a document's `doc_id` already exists in `ingest_state` under a different `tenant_id`, then the system shall dead-letter it with stage `upsert` and reason `tenant_conflict` and leave the existing chunks unchanged (S02-Q13). |
+| S02-AC-35 | If a document's `doc_id` already exists in `ingest_state` under a different `tenant_id`, then the system shall dead-letter it with stage `upsert` and reason `tenant_conflict` and leave the existing chunks unchanged (decision S02-Q13). |
+| S02-AC-36 | If chunks already stored in `HCS_DB` carry an `embedding_model` different from the configured embedder's `<model>@<dims>`, then `hcs ingest` shall refuse before reading any row, print both `embedding_model` values and `HCS_DB`, exit with status 2, and leave chunks, hashes and watermarks unchanged (D14, ADR-007; decision S02-Q12). |
 
 ## Diagrams
 
@@ -153,6 +159,10 @@ sequenceDiagram
   alt mismatch or missing
     I-->>O: refuse, exit 2 (nothing read)
   end
+  I->>I: compare stored chunks' embedding_model with configured model@dims
+  alt different embedding_model
+    I-->>O: refuse, exit 2 (nothing read)
+  end
   I->>S: new run_id, fixed run_upper_bound, window start per source
   loop each source
     I->>W: rows with watermark < updated_at <= run_upper_bound
@@ -175,7 +185,7 @@ flowchart LR
   K -- no --> G{Document has geohash6 and person names?}
   G -- no --> U[No link: possible new lead]
   G -- yes --> F{Same-tenant contact in same geohash6 with JW >= 0.9?}
-  F -- yes --> N[Link: method name_geohash6, confidence per S02-Q4]
+  F -- yes --> N[Link: method name_geohash6, confidence = JW score, 4 dp]
   F -- no --> U
 ```
 
@@ -187,7 +197,7 @@ Each source is one Parquet table under `HCS_DATA_DIR` produced by SPEC-01 (physi
 types: SPEC-01 Contracts "Source tables", which are a superset of this contract, S01-AC-3). Only
 the columns listed below are read; any other column in the file (for example SPEC-01's canary
 `internal_memo`) is ignored (S02-AC-1). A file missing a contracted column fails that source
-(S02-AC-5). Column names are aligned with SPEC-01 (S02-Q1, resolved).
+(S02-AC-5). Column names are aligned with SPEC-01 (decision S02-Q1).
 
 | Source | Format handling | Contracted columns | Text composition | Contact keys | Event date |
 |---|---|---|---|---|---|
@@ -253,27 +263,33 @@ no rules, model call, embedding or write (AC-11).
 
 | Field | Rule | On violation |
 |---|---|---|
-| `person_names[]` | each string: letters, spaces, `'` and `-`, at most 60 characters (as DESIGN 3.5 `name_fragment`); at most 5 items (S02-Q3) | item dropped, logged |
-| `addresses[]` | each string at most 80 characters (as DESIGN 3.5 `location_text`); at most 3 items (S02-Q3); geocoded server-side only | item dropped, logged |
+| `person_names[]` | each string: letters, spaces, `'` and `-`, at most 60 characters (as DESIGN 3.5 `name_fragment`); at most 5 items (decision S02-Q3) | item dropped, logged |
+| `addresses[]` | each string at most 80 characters (as DESIGN 3.5 `location_text`); at most 3 items (decision S02-Q3); geocoded server-side only | item dropped, logged |
 | `property.type` | `house, condo, townhouse, land, multi_family`; `unknown` means absent | field dropped, logged (`unknown` not logged) |
 | `property.beds` | integer 0-12 | field dropped, logged |
 | `property.features[]` | mapped onto the controlled vocabulary; unmapped items dropped | item dropped, logged |
 | `intent` | `buyer, seller, renter, investor`; `unknown` means absent | field dropped, logged |
-| `timeframe` | string; not persisted (S02-Q10) | n/a |
+| `timeframe` | string; not persisted (decision S02-Q10) | n/a |
 | any other field | not in schema | dropped, logged |
 
+- Leftover rule (decision S02-Q2): a changed document goes to the model only when it has free
+  text and its person identity (no contact key and no structured person name) or its location
+  (no structured address and no zip) is still unresolved after the rules and its contracted
+  structured columns.
 - Precedence: rule and structured-column values win over model values for the same field;
   model values fill only fields the rules left empty; person names and addresses are unions
-  (S02-Q2).
-- Model input is the composed text truncated to 1600 characters, plus the source name (S02-Q3).
+  (decision S02-Q2).
+- Model input is the composed text truncated to 1600 characters, plus the source name; the
+  model output is capped as in the table above, and `features` are bounded by the controlled
+  vocabulary (decision S02-Q3).
 
 ### 5. Geo fields (A7, ADR-002, ADR-009)
 
 Address precedence: structured address column, then validated model `addresses` in order, then
-a rule-found zip (S02-Q9). The first gazetteer match wins. Fine match (address or street):
+a rule-found zip (decision S02-Q9). The first gazetteer match wins. Fine match (address or street):
 `zip`, `city`, `neighbourhood`, `geohash6`, `geohash5`. Coarse match (zip or city): `zip`,
 `city`, `neighbourhood` if the gazetteer gives one; geohashes null. No match: all null.
-`lat`/`lng` are not stored on chunks (DESIGN 3.3 has no such field; S02-Q10).
+`lat`/`lng` are not stored on chunks (DESIGN 3.3 has no such field; decision S02-Q10).
 
 ### 6. Entity resolution (A8, D10)
 
@@ -281,7 +297,17 @@ a rule-found zip (S02-Q9). The first gazetteer match wins. Fine match (address o
   the contact directory **within the document's tenant**. Confidence 1.0.
 - Otherwise, if the document has `geohash6` and person names: candidates are same-tenant
   contacts with the same `geohash6`; a candidate links when the Jaro-Winkler similarity between
-  a normalised person name and the contact's normalised full name is at least 0.9 (S02-Q5).
+  a normalised person name and the contact's normalised full name is at least 0.9.
+- Name forms (decision S02-Q5): both sides are normalised (lower-case, accents folded,
+  whitespace collapsed); the contact side is the full name "first last"; the document side is
+  each person name of two or more tokens. A single-token person name never links; single
+  tokens are not compared with `last_name`, and "last first" is not tried.
+- Confidence (decision S02-Q4): deterministic links 1.0; fuzzy links the Jaro-Winkler score
+  rounded to 4 decimal places. Ingestion does not read `HCS_LINK_CONFIDENCE_MIN`; with the
+  defaults every stored fuzzy link is at or above 0.9, and sub-threshold links exist at query
+  time only when `HCS_LINK_CONFIDENCE_MIN` is raised above 0.9 (SPEC-04, D5).
+- Visibility (decision S02-Q6): links never change `agent_ids`; a chunk is visible only to the
+  source row's agent, whatever contacts it links to.
 - `method` enum: `contact_id`, `email`, `phone`, `name_geohash6`.
 - Links are document-level and copied to each chunk (S02-AC-19).
 
@@ -310,7 +336,10 @@ All fields are always present; unknown scalars are `null`, unknown lists are `[]
 }
 ```
 
-- `agent_ids` = `[attrs.agent_id]` of the source row (S02-Q6). Never empty (D8).
+- `agent_ids` = `[attrs.agent_id]` of the source row only; linking never widens it (decision
+  S02-Q6). Never empty (D8).
+- Not persisted (decision S02-Q10): `timeframe`, baths, price, `lat`/`lng`. Baths and price
+  still feed the listing text line (Contracts 1); none of them ever blocks a document.
 - `event_date` is a BSON date at UTC midnight, never a string.
 - The DESIGN 3.3 scalar `link_confidence` is replaced by per-link `confidence` (D10).
 - `embedding_model`: `hashing-v1@<dims>` for the fake provider,
@@ -330,7 +359,7 @@ Missing place parts are omitted with their separator (for example `[call summary
 | `listing_descriptions` | listing |
 | `crm_activity` | crm activity |
 
-### 9. `ingest_state` and dead-letter records (DESIGN 3.3; S02-Q11, resolved with SPEC-03)
+### 9. `ingest_state` and dead-letter records (DESIGN 3.3; decision S02-Q11, with SPEC-03)
 
 Hashes, watermarks and runs live in `ingest_state`, told apart by `kind` (key layout per
 SPEC-03 Contracts `ingest_state`); dead-letter records live in the `dead_letter` collection
@@ -355,6 +384,8 @@ SPEC-03 Contracts `ingest_state`); dead-letter records live in the `dead_letter`
 
 - `run_id` format `run-` + 6-digit sequence, assigned from `ingest_state` (deterministic,
   unique per database). `retry_of` is null for a normal run.
+- `run_upper_bound` is `HCS_TODAY` at 23:59:59Z when `HCS_TODAY` is set, otherwise the real
+  UTC clock at run start (decision S02-Q8).
 - Dead-letter `stage` enum: `normalise`, `extract`, `resolve`, `embed`, `upsert`.
 - Reason codes: `missing_id`, `missing_tenant_id`, `missing_agent_id`, `invalid_event_date`,
   `malformed_payload`, `invalid_csv_value`, `invalid_structured_value`, `empty_text`, `llm_error`,
@@ -387,7 +418,12 @@ digest=sha256:<64 lower-case hex>
   computed from collection reads, not from a search index, so mongot lag cannot change it.
 - Exit status: 0 when every source completed and reconciled (dead-letter entries allowed);
   1 when a source failed or did not reconcile, or the store was unreachable; 2 when refused
-  before reading (usage error, unknown or malformed run id, missing index, dimension guard).
+  before reading (usage error, unknown or malformed run id, missing index, dimension guard,
+  `embedding_model` guard).
+- `embedding_model` guard (S02-AC-36): before any row is read, the configured
+  `<model>@<dims>` is compared with the `embedding_model` of chunks already stored in `HCS_DB`;
+  an empty `contact_chunks` passes. On a difference the refusal prints both values and `HCS_DB`
+  and names the remedy (another `HCS_DB`, D14). Same rule as SPEC-03 S03-Q3 option (b).
 - Errors name the setting to fix (`HCS_DB`, `HCS_EMBED_DIMS`, `hcs indexes apply --wait`,
   `docker compose up -d --wait`) and never print credentials, stack traces or row content.
 
@@ -395,7 +431,7 @@ digest=sha256:<64 lower-case hex>
 
 `HCS_MODEL_PROVIDER`, `HCS_CHAT_MODEL`, `HCS_EMBED_MODEL`, `HCS_EMBED_DIMS`,
 `HCS_MONGODB_URI`, `HCS_DB`, `HCS_TODAY`, `HCS_DATA_DIR`. `HCS_LINK_CONFIDENCE_MIN` is applied
-at query time by SPEC-04 (S02-Q4).
+at query time by SPEC-04 and is not read by ingestion (decision S02-Q4).
 
 ### 12. Logged events
 
@@ -412,6 +448,7 @@ output text, contact-key values, `OPENAI_API_KEY` (S02-AC-32; security skill A09
 | Planted injection notes | SPEC-01 | this spec (S02-AC-18) | |
 | Contacts with `tenant_id`, `contact_id`, normalised `email`, E.164 `phone`, `first_name`, `last_name`, `geohash6` | SPEC-01 / SPEC-03 seed | this spec (contact directory) | `geohash6` of the contact address is required for A8 step 2 |
 | `contact_chunks_vec` with `numDimensions` | SPEC-03 | this spec (S02-AC-29) | |
+| `embedding_model` guard on existing chunks | this spec (S02-AC-36) | SPEC-03 (S03-Q3, same decision) | refuse with exit 2 on a different `embedding_model` |
 | Chunk document (Contracts 7) | this spec | SPEC-03 (index fields), SPEC-04 (retrieval, grouping, evidence) | no scalar `link_confidence` |
 | `ingest_state` kinds and `dead_letter` records (Contracts 9) | this spec | SPEC-03 (store adapter) | layout per SPEC-03 Contracts |
 
@@ -420,6 +457,13 @@ output text, contact-key values, `OPENAI_API_KEY` (S02-AC-32; security skill A09
 | Case | Expected outcome |
 |---|---|
 | Empty window (no rows) | `read=0` for that source; watermark advances to `run_upper_bound`; exit 0. |
+| Window with dead-lettered rows that reconciles | Watermark advances to `run_upper_bound`; the dead-lettered rows are replayed with `--retry-window <run_id>` (S02-AC-4, S02-AC-3). |
+| `HCS_TODAY=2026-06-01` | `run_upper_bound` is `2026-06-01T23:59:59Z` (S02-AC-2). |
+| Document with only a single-token person name (for example "Maria") and no key | Never fuzzy-linked; chunks kept unlinked (S02-AC-23, S02-AC-26). |
+| Fuzzy link to a contact owned by another agent of the same tenant | Link stored; `agent_ids` stays the source row's agent only (S02-AC-25). |
+| Listing with baths and price | Both appear in the composed listing text; neither is a chunk field (Contracts 7). |
+| `HCS_DB=hcs_fake` already holding `hashing-v1@512` chunks, run with OpenAI at 512 dimensions | Dimension guard passes; `embedding_model` guard refuses, exit 2, nothing read (S02-AC-36). |
+| Empty `contact_chunks` | `embedding_model` guard passes (S02-AC-36). |
 | Second run with no source change | `upserted=0` on every line (BLUEPRINT e2e "run 2"); digest unchanged. |
 | Retry of run 1 after a full run 1 | Rows re-read, all `skipped` (hashes committed); digest equals run 1 (AC-10). |
 | Retry after run 1 crashed between chunk write and hash commit | Document reprocessed; chunks replaced by `chunk_id`; no duplicates; digest equals a clean run (AC-10). |
@@ -429,8 +473,8 @@ output text, contact-key values, `OPENAI_API_KEY` (S02-AC-32; security skill A09
 | Changed row now corrupt | Dead-lettered; previous chunks stay untouched because nothing is written and the hash is not committed. |
 | Only `updated_at` changed | Same hash, `skipped` (S02-AC-11). |
 | Duplicate row id within one window | Same `doc_id`: processed once per occurrence in file order; the last occurrence wins; reconciliation counts each row read. |
-| Same `doc_id` in two tenants | `tenant_conflict` dead-letter; existing chunks untouched (S02-AC-35, S02-Q13). |
-| Oversized text (for example 100 kB) | Fully chunked; model input truncated to 1600 characters (S02-Q3). |
+| Same `doc_id` in two tenants | `tenant_conflict` dead-letter; existing chunks untouched (S02-AC-35). |
+| Oversized text (for example 100 kB) | Fully chunked; model input truncated to 1600 characters (Contracts 4). |
 | Non-contracted column with a sentinel value | Sentinel appears nowhere (S02-AC-1). |
 | Source file missing or lacking a contracted column | That source fails, watermark unchanged, others continue, exit 1 (S02-AC-5). |
 | Malformed `payload` JSON | `normalise` / `malformed_payload` (S02-AC-9). |
@@ -449,7 +493,7 @@ output text, contact-key values, `OPENAI_API_KEY` (S02-AC-32; security skill A09
 | Mongo unreachable at start | Exit 1, message names `docker compose up -d --wait`; no watermark change. |
 | `contact_id` column points to another tenant's contact or to no contact | No link (S02-AC-24); chunk kept unlinked (S02-AC-26). |
 | Email matches contacts in two tenants | Only the same-tenant contact is linked. |
-| Two same-tenant contacts in the same `geohash6` both score JW ≥ 0.9 | Both linked (S02-AC-23); confidence per S02-Q4. |
+| Two same-tenant contacts in the same `geohash6` both score JW ≥ 0.9 | Both linked (S02-AC-23), each with its own JW score as `confidence`; no ambiguity penalty. |
 | Planted duplicate contacts | Linked as found; no merge (non-goal). |
 | Planted `possible_new_lead` rows (SPEC-01 S01-AC-15) | No key and no JW ≥ 0.9 name match: unlinked, geo fields set when the address matches; surfaces as a possible new lead in SPEC-04. |
 | Planted `no_name` rows (SPEC-01 S01-AC-14) | Linked by email or phone key only (S02-AC-22). |
@@ -461,7 +505,7 @@ output text, contact-key values, `OPENAI_API_KEY` (S02-AC-32; security skill A09
 
 | Input | Cap | Normalise | Validate / allow-list | Model / query use | Proven by |
 |---|---|---|---|---|---|
-| Warehouse text columns | model input 1600 characters (S02-Q3); chunk 1600 | NFC, control chars removed, whitespace collapsed | contracted columns only | passed to the chat model only as quoted data in a fixed prompt with the source name (P00 adapter, DESIGN 2.5); never a key, path or operator | S02-AC-1, S02-AC-18, S02-AC-32 |
+| Warehouse text columns | model input 1600 characters (Contracts 4); chunk 1600 | NFC, control chars removed, whitespace collapsed | contracted columns only | passed to the chat model only as quoted data in a fixed prompt with the source name (P00 adapter, DESIGN 2.5); never a key, path or operator | S02-AC-1, S02-AC-18, S02-AC-32 |
 | `crm_activity.payload` | n/a | parsed as JSON data | allow-listed paths only | flattened into text as data | S02-AC-1, S02-AC-9 |
 | Contact-key columns and rule-found keys | n/a | E.164 phone, lower-case email | unnormalisable keys dropped | used only as equality values inside the document's tenant | S02-AC-22, S02-AC-24 |
 | Chat-model extraction output | arrays capped (Contracts 4) | features mapped to vocabulary | closed schema, field-by-field drops logged | never sets `tenant_id`, `agent_ids`, `contact_ids`, `links`, coordinates or any key; addresses re-geocoded by the gazetteer | S02-AC-16, S02-AC-17, S02-AC-18 |
@@ -473,30 +517,29 @@ only from directory lookups constrained to that tenant.
 
 ## [NEEDS CLARIFICATION]
 
-| # | Question | Proposed default | Affects |
-|---|---|---|---|
-| S02-Q2 | What makes a document a "leftover" that goes to the model (DESIGN A6 "remaining free text that rules could not resolve"), and who wins on conflicts? Options: (a) free text present and person identity (no contact key, no structured name) or location (no structured address, no zip) unresolved; (b) any residual free text after rule spans are removed; (c) every document with free text. Conflicts: rules win vs model wins. | (a), with rules and structured columns winning and the model filling only empty fields; person names and addresses are unions. | S02-AC-14, S02-AC-15, S02-AC-16 |
-| S02-Q3 | Limits for model input and output, which DESIGN does not give. Options for input: (a) 1600 characters (one chunk budget, security skill "truncated to the chunk budget"); (b) whole document; (c) 4 × 1600. Output: item caps for `person_names` and `addresses`. | (a) 1600 characters; `person_names` ≤ 5, `addresses` ≤ 3; `features` bounded by the vocabulary. | Contracts 4, S02-AC-16 |
-| S02-Q4 | A fuzzy link needs JW ≥ 0.9 (BLUEPRINT P02a) and `HCS_LINK_CONFIDENCE_MIN` defaults to 0.9, so with defaults no stored link is ever "below the threshold" (DESIGN A8 step 3). What is a fuzzy link's `confidence`? Options: (a) the JW score; sub-threshold links exist only when `HCS_LINK_CONFIDENCE_MIN` is raised above 0.9; (b) JW score scaled down when several candidates match (ambiguity penalty); (c) store candidates with JW in [0.8, 0.9) as low-confidence links. | (a) `confidence` = JW score rounded to 4 decimals; deterministic links 1.0; ingestion does not read `HCS_LINK_CONFIDENCE_MIN`. | S02-AC-23, Contracts 6, SPEC-04 D5 tests |
-| S02-Q5 | Which name forms are compared in fuzzy matching? Options: (a) normalised (lower-case, accents folded, whitespace collapsed) person name vs contact full name "first last"; single-token names never link; (b) also compare single tokens against `last_name`; (c) also try "last first". | (a). | S02-AC-23 |
-| S02-Q6 | Which agents may see a chunk? Options: (a) only the source row's `agent_id`; (b) union with the `agent_ids` of linked contacts; (c) union only for deterministic links. A wrong fuzzy link under (b) would widen visibility. | (a) row owner only; linking never widens `agent_ids`. | Contracts 7, SPEC-04 AC-3 tests |
-| S02-Q7 | Does a source watermark advance when some rows of the window were dead-lettered? Options: (a) yes, once reconciliation holds; dead-lettered rows are replayed with `--retry-window`; (b) no, the watermark stays until the DLQ for that window is empty; (c) advance only to just below the earliest dead-lettered `updated_at`. A retry never moves a watermark backwards. | (a). | S02-AC-3, S02-AC-4 |
-| S02-Q8 | What is `run_upper_bound` when `HCS_TODAY` (a date) is set? Options: (a) `HCS_TODAY` at 23:59:59Z; (b) `HCS_TODAY` at 00:00:00Z; (c) always the real clock. Without `HCS_TODAY`: the real UTC clock at run start. | (a); real clock when unset. | S02-AC-2, S02-AC-7 |
-| S02-Q9 | Which address wins for geo fields, and does a coarse match get geohashes? Options: (a) structured address column, then model addresses, then a rule-found zip; geohashes only for address- or street-precision matches; (b) geohash also from zip or city centroids; (c) the most precise match among all candidates wins. | (a). | S02-AC-20, S02-AC-21, Contracts 5 |
-| S02-Q10 | Signals with no chunk field in DESIGN 3.3 (`timeframe`, baths, price, `lat`/`lng`): persist them? Options: (a) not persisted; (b) add fields (needs SPEC-03 and SPEC-04 agreement). | (a) not persisted; they never block a document. | Contracts 4, 5, 7 |
-| S02-Q12 | D14's dimension guard cannot tell fake and OpenAI vectors apart when both use 512 dimensions. Should ingest also refuse when existing chunks in `HCS_DB` carry a different `embedding_model`? Options: (a) yes, refuse with exit 2; (b) no, rely on `HCS_DB` per provider. | (a), as a new criterion S02-AC-36 once approved. Same question as SPEC-03 S03-Q3; one answer applies to both. | S02-AC-29, D14 |
-| S02-Q13 | Should a `doc_id` already owned by another tenant be dead-lettered rather than overwritten? Options: (a) dead-letter `upsert` / `tenant_conflict`; (b) overwrite (trust row ids as globally unique). | (a). | S02-AC-35 |
-| S02-Q14 | Deleted source rows and concurrent runs: in scope? Options: (a) out of scope (no delete feed in the contract; manual runs, ADR-010); (b) add a tombstone column and a run lock. | (a) out of scope. | Non-goals |
-| S02-Q15 | UX opportunities for the runner: `hcs ingest --source <name>`, `--dry-run`, a DLQ list/replay command, progress output. | Out of scope. | Contracts 10 |
+None: every item was answered by the user (proposed default accepted for each); see Decisions.
 
-### Resolved in cross-spec review
+## Decisions
 
-These items are settled by BLUEPRINT or by a contract in another spec; the IDs are kept so references stay valid.
+The IDs are kept so references elsewhere stay valid.
 
-| # | Resolution |
+| ID | Decision |
 |---|---|
-| S02-Q1 | Contracts 1 uses SPEC-01's physical column names (`event_date` per source, `signin_date` for sign-ins, `to` as one comma-separated string, listing `street_address`/`zip`/`city`); all sources are Parquet; payload allow-list `note`, `channel`, `listing_id`, `address`, which SPEC-01 writes. |
-| S02-Q11 | Hashes, watermarks and runs live in `ingest_state` with a `kind` field and SPEC-03's key layout; dead-letter records live in the separate `dead_letter` collection (DESIGN 3.3, SPEC-03). A row without an id gets `doc_id: null`, and such records are never collapsed by the uniqueness rule. |
+| S02-Q1 | Contracts 1 uses SPEC-01's physical column names (`event_date` per source, `signin_date` for sign-ins, `to` as one comma-separated string, listing `street_address`/`zip`/`city`); all sources are Parquet; payload allow-list `note`, `channel`, `listing_id`, `address`, which SPEC-01 writes (cross-spec review). |
+| S02-Q2 | A changed document goes to the model only when it has free text and its person identity (no contact key, no structured name) or its location (no structured address, no zip) is unresolved after rules and structured columns. Rules and structured columns win on conflicts; the model fills only empty fields; person names and addresses are unions (S02-AC-14, S02-AC-15, S02-AC-16, Contracts 4). |
+| S02-Q3 | Model input is the composed text truncated to 1600 characters plus the source name; output caps `person_names` ≤ 5, `addresses` ≤ 3, `features` bounded by the controlled vocabulary (Contracts 4, S02-AC-16). |
+| S02-Q4 | Fuzzy-link `confidence` is the Jaro-Winkler score rounded to 4 decimal places; deterministic links 1.0; no ambiguity penalty; ingestion does not read `HCS_LINK_CONFIDENCE_MIN` (S02-AC-23, Contracts 6, Contracts 11). |
+| S02-Q5 | Fuzzy matching compares the normalised (lower-case, accents folded, whitespace collapsed) document person name of two or more tokens with the contact's normalised full name "first last"; single-token names never link; no `last_name`-only or "last first" comparison (S02-AC-23, Contracts 6). |
+| S02-Q6 | Chunk visibility is the source row owner only: `agent_ids` = `[agent_id]` of the row; linking never widens it (S02-AC-25, Contracts 6, Contracts 7). |
+| S02-Q7 | A source watermark advances to `run_upper_bound` once reconciliation holds, even with dead-lettered rows; those rows are replayed with `--retry-window`; a retry never moves a watermark backwards (S02-AC-3, S02-AC-4). |
+| S02-Q8 | `run_upper_bound` is `HCS_TODAY` at 23:59:59Z when set, otherwise the real UTC clock at run start (S02-AC-2, Contracts 9). |
+| S02-Q9 | Address precedence for geo fields: structured address column, then validated model addresses, then a rule-found zip; first gazetteer match wins; geohashes only for address- or street-precision matches (S02-AC-20, S02-AC-21, Contracts 5). |
+| S02-Q10 | `timeframe`, baths, price and `lat`/`lng` are not persisted on chunks and never block a document (Contracts 4, 5, 7). |
+| S02-Q11 | Hashes, watermarks and runs live in `ingest_state` with a `kind` field and SPEC-03's key layout; dead-letter records live in the separate `dead_letter` collection (DESIGN 3.3, SPEC-03). A row without an id gets `doc_id: null`, and such records are never collapsed by the uniqueness rule (cross-spec review; Contracts 9). |
+| S02-Q12 | Ingest also refuses with exit 2 when chunks already in `HCS_DB` carry a different `embedding_model`; new criterion S02-AC-36. Same answer as SPEC-03 S03-Q3. |
+| S02-Q13 | A `doc_id` already owned by another tenant is dead-lettered with stage `upsert` and reason `tenant_conflict`, never overwritten (S02-AC-35). |
+| S02-Q14 | Deleted source rows and concurrent-run locking are out of scope (Non-goals). |
+| S02-Q15 | Runner UX extras (`--source`, `--dry-run`, DLQ list/replay command, progress output) are out of scope (Non-goals). |
 
 ## Traceability
 
@@ -539,12 +582,13 @@ These items are settled by BLUEPRINT or by a contract in another spec; the IDs a
 | S02-AC-32 | Security skill A09; DESIGN 8 "PII sent to an LLM" | `test_s02_ac32_*` (capture logs and DLQ; assert no sentinel text, email or phone) | hermetic |
 | S02-AC-33 | ADR-010 CLI | `test_s02_ac33_*` | hermetic |
 | S02-AC-34 | P1; DESIGN 7 "lexical search is unchanged" | `test_s02_ac34_*` (directory spy has no write calls; integration: `contacts` documents unchanged) | hermetic + integration |
-| S02-AC-35 | P2 (derived; S02-Q13) | `test_s02_ac35_*` | hermetic |
+| S02-AC-35 | P2; decision S02-Q13 | `test_s02_ac35_*` | hermetic |
+| S02-AC-36 | BLUEPRINT D14; ADR-007 "vectors from different providers never mix in one index"; decision S02-Q12 (= SPEC-03 S03-Q3) | `test_s02_ac36_*` (store pre-seeded with chunks of another `embedding_model` at the same dimensions: refusal before any source read; empty store passes) | hermetic + integration |
 
 **Gap analysis (constitution and rules).**
 - P1: S02-AC-34 (ingestion never touches `contacts`). P1-LEX is query-side (SPEC-04).
 - P2 / SEC-P2: scope fields come only from contracted row columns (S02-AC-10, S02-AC-18,
-  S02-Q6); links stay within the tenant (S02-AC-24, S02-AC-35). Query-time scope is SPEC-04.
+  decision S02-Q6); links stay within the tenant (S02-AC-24, S02-AC-35). Query-time scope is SPEC-04.
 - P3 / SEC-P3: S02-AC-16, S02-AC-17, S02-AC-18; geo only from the gazetteer (S02-AC-20).
 - P4: AC-10, AC-11, AC-12, S02-AC-2..5, S02-AC-30, S02-AC-31.
 - P5: AC-11, S02-AC-13..15 (rules first, one call per document, none when resolved).
@@ -555,7 +599,7 @@ These items are settled by BLUEPRINT or by a contract in another spec; the IDs a
 - Determinism: injected clock for `run_upper_bound` and `at`, sequence run ids, SHA-256
   hashing, fake providers in every hermetic test (S02-AC-7).
 - Failure modes: model error/timeout (S02-AC-17), embed error and dimension mismatch
-  (S02-AC-28, S02-AC-29), corrupt rows and DLQ (AC-12, S02-AC-9, S02-AC-10), write errors
+  (S02-AC-28, S02-AC-29), provider mixing at equal dimensions (S02-AC-36), corrupt rows and DLQ (AC-12, S02-AC-9, S02-AC-10), write errors
   (S02-AC-31), mongot lag (digest reads the collection; Contracts 10), index not yet queryable
   (edge cases). Empty lexical `should` does not apply.
 
@@ -567,9 +611,9 @@ These items are settled by BLUEPRINT or by a contract in another spec; the IDs a
 | AC-11 | `uv run pytest -q -k ac11` (hermetic and `-m integration`): skip path records zero model and embedder calls. E2E: the second `hcs ingest --all` prints `upserted=0` on every line. |
 | AC-12 | `uv run pytest -q -k ac12` (hermetic and `-m integration`). E2E: run 1 `dlq=` total equals the planted corrupt-row count in the SPEC-01 manifest, and each DLQ record's stage and reason match the manifest. |
 | S02-AC-1 | `uv run pytest -q -k s02_ac1_`: a sentinel in a non-contracted column and a non-allow-listed payload path is absent from documents, chunks, model and embedder spy inputs, DLQ and captured logs. |
-| S02-AC-2 | `uv run pytest -q -k s02_ac2_`: rows at `updated_at == watermark` are excluded, `== run_upper_bound` included, `> run_upper_bound` excluded; run record stored. |
+| S02-AC-2 | `uv run pytest -q -k s02_ac2_`: rows at `updated_at == watermark` are excluded, `== run_upper_bound` included, `> run_upper_bound` excluded; run record stored; with `HCS_TODAY=2026-06-01` the stored `run_upper_bound` is `2026-06-01T23:59:59Z`. |
 | S02-AC-3 | `uv run pytest -q -k s02_ac3_`: retry reads the stored windows under a new `run_id`; watermarks not lowered. |
-| S02-AC-4 | `uv run pytest -q -k s02_ac4_`: watermark equals `run_upper_bound` after a reconciled source. |
+| S02-AC-4 | `uv run pytest -q -k s02_ac4_`: watermark equals `run_upper_bound` after a reconciled source, including one with dead-lettered rows. |
 | S02-AC-5 | `uv run pytest -q -k s02_ac5_`: missing file or column leaves that watermark unchanged, other sources advance, exit 1. |
 | S02-AC-6 | `uv run pytest -q -k s02_ac6_` (hermetic and `-m integration`); E2E `hcs ingest --all` output matches Contracts 10 and each line satisfies `read = upserted + skipped + dlq`. |
 | S02-AC-7 | `uv run pytest -q -k s02_ac7_`: two runs from empty stores in subprocesses with different `PYTHONHASHSEED` give byte-identical chunks and digest. |
@@ -581,16 +625,16 @@ These items are settled by BLUEPRINT or by a contract in another spec; the IDs a
 | S02-AC-13 | `uv run pytest -q -k s02_ac13_`: spy call order shows rules output before any model call. |
 | S02-AC-14 | `uv run pytest -q -k s02_ac14_`: a 3-chunk leftover document records exactly one extraction call. |
 | S02-AC-15 | `uv run pytest -q -k s02_ac15_`: a document with contact key and structured address records zero calls. |
-| S02-AC-16 | `uv run pytest -q -k s02_ac16_`: scripted outputs; validated signals and one log record per drop. |
+| S02-AC-16 | `uv run pytest -q -k s02_ac16_`: scripted outputs; validated signals and one log record per drop; a rule value beats a conflicting model value, a model value fills an empty field, and names and addresses are unions. |
 | S02-AC-17 | `uv run pytest -q -k s02_ac17_`: scripted string, list, exception and delay each dead-letter with stage `extract`; next document still processed. |
 | S02-AC-18 | `uv run pytest -q -k s02_ac18_`: injected output and planted injection notes leave `tenant_id`, `agent_ids`, `links`, `contact_ids`, `embedding_model` and geo fields equal to the clean baseline. |
 | S02-AC-19 | `uv run pytest -q -k s02_ac19_`: all chunks of a multi-chunk document share the signal, geo and link fields. |
 | S02-AC-20 | `uv run pytest -q -k s02_ac20_`: gazetteer fine match sets all geo fields; `geohash5` is the prefix of `geohash6`. |
 | S02-AC-21 | `uv run pytest -q -k s02_ac21_`: unmatched address gives null geo fields and no DLQ; zip-only match gives null geohashes. |
 | S02-AC-22 | `uv run pytest -q -k s02_ac22_`: each key type links with confidence 1.0 and its method. |
-| S02-AC-23 | `uv run pytest -q -k s02_ac23_`: JW 0.9 links, 0.89 does not; a match in a neighbouring cell does not link; no fuzzy step after a deterministic link. |
+| S02-AC-23 | `uv run pytest -q -k s02_ac23_`: JW 0.9 links, 0.89 does not; stored `confidence` equals the JW score rounded to 4 decimals; a single-token name never links; a match in a neighbouring cell does not link; no fuzzy step after a deterministic link. |
 | S02-AC-24 | `uv run pytest -q -k s02_ac24_`: other-tenant key and name matches never link. |
-| S02-AC-25 | `uv run pytest -q -k s02_ac25_`; integration: stored chunks have `links` and `contact_ids` consistent and sorted. |
+| S02-AC-25 | `uv run pytest -q -k s02_ac25_`: a document linked to a contact owned by another agent keeps `agent_ids` equal to the source row's agent only; integration: stored chunks have `links` and `contact_ids` consistent and sorted, and every `agent_ids` has exactly one element. |
 | S02-AC-26 | `uv run pytest -q -k s02_ac26_`: unlinked document has embedded chunks with empty `links` and `contact_ids`. |
 | S02-AC-27 | `uv run pytest -q -k s02_ac27_`: embedder spy input starts with the header; stored `text` does not; `embedding_model` equals `hashing-v1@512`. |
 | S02-AC-28 | `uv run pytest -q -k s02_ac28_`: failing and wrong-length embedder spies dead-letter with stage `embed`. |
@@ -601,3 +645,4 @@ These items are settled by BLUEPRINT or by a contract in another spec; the IDs a
 | S02-AC-33 | `uv run pytest -q -k s02_ac33_`: missing `--all`, malformed or unknown run id each exit 2 with no rows read. |
 | S02-AC-34 | `uv run pytest -q -k s02_ac34_` (hermetic and `-m integration`): `contacts` documents are identical before and after ingest. |
 | S02-AC-35 | `uv run pytest -q -k s02_ac35_`: same `doc_id` from another tenant dead-letters with `tenant_conflict`; existing chunks unchanged. |
+| S02-AC-36 | `uv run pytest --collect-only -q -k s02_ac36_` lists hermetic and integration tests; `uv run pytest -q -k s02_ac36_` (hermetic and `-m integration`): with chunks of `hashing-v1@512` stored and the embedder configured as `text-embedding-3-small@512`, `hcs ingest --all` exits 2, prints both `embedding_model` values and `HCS_DB`, the source reader spy records no read, and `contact_chunks` and `ingest_state` are unchanged; with an empty `contact_chunks` the run proceeds. |

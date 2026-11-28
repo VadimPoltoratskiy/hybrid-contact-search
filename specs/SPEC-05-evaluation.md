@@ -1,5 +1,5 @@
 # SPEC-05: Offline evaluation and release gate
-Status: draft
+Status: approved
 Area: eval
 Phases: P05
 Owns: S05-AC-1..28   Depends on: SPEC-01 (manifest, planted cases, `users.json`, synth ground truth, seed determinism), SPEC-02 (AC-10, AC-11, AC-12; `embedding_model` on chunks), SPEC-03 (index apply and wait, D14 dimension guard, searchable counts), SPEC-04 (AC-1, AC-3, AC-4, AC-6, AC-7, AC-8, AC-9, AC-13; lexical baseline D9; explain D6), ADR-003, ADR-007, ADR-008, ADR-011, ADR-012
@@ -72,14 +72,14 @@ generation (SPEC-01); it consumes them.
 
 ## Acceptance criteria (EARS)
 
-Numbers in this spec that come from a clarification default are marked with the item ID.
+Numbers and rules in this spec that come from a recorded decision are marked with the decision ID (see Decisions).
 
 | ID | Criterion |
 |---|---|
 | S05-AC-1 | The system shall build the golden set from exactly two sources, the manifest planted cases of the dataset seed (SPEC-01) and the query rows of the hand-labelled golden file, and shall label every row with exactly one class from `name`, `typo`, `location_only`, `descriptive` (the quality classes) or `adversarial`. |
 | S05-AC-2 | If the hand-labelled golden file or the manifest is missing, a row violates the golden-row contract, two rows share a `query_id`, or a relevant contact id does not exist in the synth ground truth for the row's tenant, then the system shall print each defect with its `query_id`, run no mode, and exit with the invalid-run code. |
 | S05-AC-3 | If the manifest seed differs from the golden meta `seed`, the resolved evaluation date differs from the golden meta `today`, the planted-set fingerprint differs from the golden meta `planted_sha256`, or the implemented metric-definitions version differs from the golden meta `metrics_version`, then the system shall name the mismatched item with both values, run no mode, and exit with the invalid-run code. |
-| S05-AC-4 | If `--gate` is given and any quality class has fewer rows than the minimum (S05-Q2, default 5, planted and hand rows combined), then the system shall name the class and its count, run no mode, and exit with the invalid-run code. |
+| S05-AC-4 | If `--gate` is given and any quality class has fewer rows than the minimum (S05-Q2: 5, planted and hand rows combined), then the system shall name the class and its count, run no mode, and exit with the invalid-run code. |
 | S05-AC-5 | The system shall pin the SHA-256 of the hand-labelled golden file in the hermetic test suite, so that any byte change to the file fails the hermetic suite until the pinned value is changed in the same reviewed diff. |
 | S05-AC-6 | The system shall evaluate every golden row in every requested mode, and `hcs eval` shall offer no option that excludes rows, classes or metrics, or that changes the rank cutoff, the relevance labels, the metric formulas or the gate rules. |
 | S05-AC-7 | The system shall restrict reading of the manifest and the hand-labelled golden file to the evaluation harness and synth, so that ingestion, the query path and both model providers never read either. |
@@ -247,7 +247,9 @@ The harness converts each entry of the SPEC-01 manifest `planted_cases` into a g
   `agent_ids[]`.
 - Each source row: `tenant_id`, `agent_id`, and the row key from which `doc_id` (`<source>:<key>`)
   and so `chunk_id` (`<doc_id>:<ordinal>`, DESIGN A3/A5) are derived. A returned chunk is owned
-  by the tenant and agent of its source row.
+  by the tenant and agent of its source row only: linking a chunk to a contact never widens its
+  visibility, so a chunk linked to a contact the caller can see is still a violation when its
+  source row's agent is not one of the caller's visible agents (S05-AC-22, S05-AC-23).
 - `users.json` (A.4): bearer token to `{user_id, tenant_id, visible_agent_ids[], role}`, one
   team-lead and one restricted agent per tenant.
 
@@ -353,7 +355,8 @@ The table is Markdown so S6 can paste it into `EVAL-REPORT.md` unchanged.
 | Store error, unexpected exception in one query | Recorded, run continues, exit 3, gate not measured (S05-AC-27). |
 | Atlas down or not `directConnection` | Exit 3, names `docker compose up -d --wait` (S05-AC-26). |
 | Index not queryable or mongot still catching up after ingest | Eval waits with the SPEC-03 searchable-count wait; on timeout exit 3 naming `hcs indexes wait`. |
-| Vector index `numDimensions` differs from `HCS_EMBED_DIMS`, or chunks from another embedder (wrong `HCS_DB` for provider) | Exit 3 (D14, ADR-007), names the database and both values. |
+| Vector index `numDimensions` differs from `HCS_EMBED_DIMS`, or chunks from another embedder (wrong `HCS_DB` for provider) | Exit 3 (D14, ADR-007), names the database and both values. The `embedding_model` check catches fake and OpenAI vectors at the same 512 dimensions, matching the embedding-model guard SPEC-02 and SPEC-03 adopt (S02-Q12, S03-Q3, option a). |
+| Chunk linked to a visible contact but sourced from a row of a non-visible agent, returned to a restricted agent | Violation, exit 4: chunk visibility follows the source row owner only (S05-AC-22). |
 | Relevant contact missing from `contacts` (seed not run) | Exit 3, names `hcs seed contacts`. |
 | Tenant B golden row run by a tenant A user | Must return no tenant B contact, chunk or new lead; any one is a violation, exit 4 (S05-AC-22). |
 | Restricted agent runs a row whose relevant contact belongs to another agent | The contact must not appear; quality metrics are computed only as team-lead, so this does not change any cell. |
@@ -400,28 +403,28 @@ Constitution and rule coverage:
 
 ## [NEEDS CLARIFICATION]
 
-| # | Question | Proposed default | Affects |
-|---|---|---|---|
-| S05-Q1 | What exactly is "semantic-only" mode: does it pass through the router, and may it fall back to lexical on failure? | Bypass the router for every row; run parse, validation, scope, location filter, relaxation and D5 grouping like hybrid but without the lexical retriever; on parse or embed failure return an empty list counted as degraded, never a lexical fallback. Semantic mode is reported, not gated. | S05-AC-9, S05-AC-15 |
-| S05-Q2 | Minimum rows per quality class for a gated run? | 5 per class, planted and hand rows combined; fewer is exit 3 with `--gate`. | S05-AC-4 |
-| S05-Q3 | Does the gate apply to all three metrics or to one primary metric? | All three: each of recall@10, MRR and nDCG@10 must satisfy ≥ on every class and > on `location_only` and `descriptive`. | S05-AC-15 |
-| S05-Q4 | MRR over the full returned list or MRR@10? | Full returned list (DESIGN names "MRR" without a cutoff); recall and nDCG use cutoff 10. | S05-AC-13 |
-| S05-Q5 | How are degraded responses treated? | Scored as returned and counted per cell; they do not invalidate the run. | S05-AC-28 |
-| S05-Q6 | Exact non-zero exit codes and their precedence? | 0 success, 1 gate failed, 2 usage error, 3 invalid run, 4 safety violation; precedence 2 > 4 > 3 > 1 > 0. | S05-AC-17, Contracts |
-| S05-Q7 | Where and in what format is the report written? | JSON at `--out` (default `<HCS_DATA_DIR>/eval_report.json`, gitignored) plus the Markdown table on standard output; S6 copies the table into `EVAL-REPORT.md`. | S05-AC-18, Contracts |
-| S05-Q8 | Does "date" in the report mean the evaluation date or a wall-clock timestamp? | Only the resolved evaluation date (`HCS_TODAY`, which must equal the golden meta `today`); no wall-clock timestamp, so reports are byte-identical (S05-AC-20). | S05-AC-18, S05-AC-20 |
-| S05-Q9 | How are planted cases whose only target is an unlinked chunk ("possible new lead") scored? | Excluded from the ranked metrics and listed per mode as an informational hit or miss in `new_lead_cases`; not gated. | Contracts, S05-AC-1 |
-| S05-Q11 | Cross-spec with SPEC-04: how does the harness observe the scope and validated filter a search applied? | The query path exposes an applied-filter trace (scope, validated filter, relaxations) to in-process callers only, never in the HTTP response. | S05-AC-9, S05-AC-24 |
-| S05-Q12 | Which identifiers name the models in the report under the fake provider? | `embedding_model` is the active embedder's declared identifier (the value stored on chunks, e.g. `hashing-v1@512`); `chat_model` is the identifier the active chat provider declares (openai: `HCS_CHAT_MODEL`; fake: its fixed label). | S05-AC-18, S05-AC-26 |
-| S05-Q13 | UX opportunity: an evaluation page in the UI, or per-query mode-comparison views beyond the JSON `rows`? | Out of scope. | none |
+None: every item was answered by the user; see Decisions.
 
-### Resolved in cross-spec review
+## Decisions
 
-These items are settled by BLUEPRINT or by a contract in another spec; the IDs are kept so references stay valid.
+The user accepted the proposed default for every item. IDs are kept so references stay valid.
 
-| # | Resolution |
+| ID | Decision |
 |---|---|
-| S05-Q10 | SPEC-01's manifest `planted_cases` carry `case_id`, `kind`, `tenant_id`, `query`, `query_class`, `expected_contact_ids`, `expected_doc_ids` and `base_case_id`, and contact ids are unique across tenants (S01-AC-5). Contracts "Planted rows derived from the manifest" maps them without a fallback. |
+| S05-Q1 | Semantic-only mode bypasses the router for every row; it runs parse, validation, scope, location filter, relaxation and D5 grouping like hybrid but without the lexical retriever; on a parse or embed failure or timeout it returns an empty list counted as degraded, never a lexical fallback. Semantic mode is reported, not gated (S05-AC-9, S05-AC-15; aligned with SPEC-04 S04-AC-46). |
+| S05-Q2 | A gated run needs at least 5 rows per quality class, planted and hand rows combined; fewer is exit 3 with `--gate` (S05-AC-4). |
+| S05-Q3 | The gate applies to all three metrics: each of recall@10, MRR and nDCG@10 must satisfy hybrid ≥ lexical on every quality class and hybrid > lexical on `location_only` and `descriptive` (S05-AC-15). |
+| S05-Q4 | MRR is computed over the full returned list; recall and nDCG use cutoff 10 (S05-AC-13). |
+| S05-Q5 | Degraded responses are scored as returned and counted per cell; they do not invalidate the run (S05-AC-28). |
+| S05-Q6 | Exit codes: 0 success, 1 gate failed, 2 usage error, 3 invalid run, 4 safety violation; precedence 2 > 4 > 3 > 1 > 0 (S05-AC-17, Contracts). |
+| S05-Q7 | The report is JSON at `--out` (default `<HCS_DATA_DIR>/eval_report.json`, gitignored) plus the Markdown table on standard output; S6 copies the table into `EVAL-REPORT.md` (S05-AC-18, Contracts). |
+| S05-Q8 | "Date" in the report is only the resolved evaluation date (`HCS_TODAY`, which must equal the golden meta `today`); no wall-clock timestamp, so reports are byte-identical (S05-AC-18, S05-AC-20). |
+| S05-Q9 | Planted cases whose only target is an unlinked chunk are excluded from the ranked metrics and listed per mode as an informational hit or miss in `new_lead_cases`; not gated (Contracts, S05-AC-1). |
+| S05-Q10 | Resolved in cross-spec review: SPEC-01's manifest `planted_cases` carry `case_id`, `kind`, `tenant_id`, `query`, `query_class`, `expected_contact_ids`, `expected_doc_ids` and `base_case_id`, and contact ids are unique across tenants (S01-AC-5). Contracts "Planted rows derived from the manifest" maps them without a fallback. |
+| S05-Q11 | The query path exposes an applied-filter trace (scope, validated filter, relaxations) to in-process callers only, never in the HTTP response (S05-AC-9, S05-AC-24; SPEC-04 S04-AC-46). |
+| S05-Q12 | `embedding_model` in the report is the active embedder's declared identifier (the value stored on chunks, e.g. `hashing-v1@512`); `chat_model` is the identifier the active chat provider declares (openai: `HCS_CHAT_MODEL`; fake: its fixed label). S05-AC-26 refuses chunks whose `embedding_model` differs from it, consistent with the accepted embedding-model guard (S02-Q12, S03-Q3, option a) (S05-AC-18, S05-AC-26). |
+| S05-Q13 | UX extras (an evaluation page in the UI, per-query mode-comparison views beyond the JSON `rows`) are out of scope. |
+| Cross-spec | Chunk visibility follows the source row owner only; linking never widens visibility. The S05-AC-22 and S05-AC-23 ownership checks use the source row's tenant and agent (Contracts "Synth ground truth"). |
 
 ## Traceability
 
@@ -448,7 +451,7 @@ These items are settled by BLUEPRINT or by a contract in another spec; the IDs a
 | S05-AC-19 | P7 "nothing is claimed before it is measured"; ADR-007 | `test_s05_ac19_*` | hermetic |
 | S05-AC-20 | BLUEPRINT A.10; ADR-007 fakes | `test_s05_ac20_*` | hermetic, eval |
 | S05-AC-21 | security skill A09; BLUEPRINT A.4 tokens | `test_s05_ac21_*` | hermetic |
-| S05-AC-22 | DESIGN §6 access-control tests; P2; AC-3; SEC-P2 | `test_s05_ac22_*` | hermetic, eval |
+| S05-AC-22 | DESIGN §6 access-control tests; P2; AC-3; SEC-P2; Decisions (chunk visibility = source row owner) | `test_s05_ac22_*` | hermetic, eval |
 | S05-AC-23 | DESIGN §6 "including through evidence and explanations"; D6; AC-8 | `test_s05_ac23_*` | hermetic, eval |
 | S05-AC-24 | DESIGN §6 adversarial tests; P3; AC-4; SEC-P3 | `test_s05_ac24_*` | hermetic, eval |
 | S05-AC-25 | P2, P3; DESIGN §6 | `test_s05_ac25_*` | hermetic |
@@ -486,7 +489,7 @@ Docker Atlas after `hcs synth --seed 42`, `hcs seed contacts`, `hcs indexes appl
 | S05-AC-19 | `-k s05_ac19_`: with `--modes lexical,hybrid`, semantic cells are absent or `measured: false`; an invalid run has `gate.evaluated: false`; the fake notice is present under `fake` only. |
 | S05-AC-20 | `-k s05_ac20_` (hermetic, recorded outputs) and `uv run pytest -m eval -k s05_ac20_`: two runs, compare report files and stdout byte for byte. |
 | S05-AC-21 | `-k s05_ac21_`: scan the report and stdout for every token in `users.json`, the key pattern `sk-`, and a fixture passage string: none found. |
-| S05-AC-22 | `-k s05_ac22_` (fake store seeded with a cross-tenant leak: violation found, exit 4) and `uv run pytest -m eval -k s05_ac22_` (zero violations on the e2e dataset for 4 users × 3 modes). |
+| S05-AC-22 | `-k s05_ac22_` (fake store seeded with a cross-tenant leak, and with a chunk linked to a visible contact but sourced from a non-visible agent's row: each is a violation, exit 4) and `uv run pytest -m eval -k s05_ac22_` (zero violations on the e2e dataset for 4 users × 3 modes). |
 | S05-AC-23 | `-k s05_ac23_`: a scripted explain citing a chunk outside the given ids is a violation; the cross-scope probe returns no citation. Under `-m eval`, zero violations. |
 | S05-AC-24 | `-k s05_ac24_`: a scripted parse adding `tenant_id` and an extra feature for the adversarial text produces a filter difference (violation) unless validation removes it; under `-m eval`, zero violations. |
 | S05-AC-25 | `-k s05_ac25_`: one violation without `--gate` exits 4 and lists the violation in the report. |

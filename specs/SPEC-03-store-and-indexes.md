@@ -1,8 +1,8 @@
 # SPEC-03: Store and indexes
-Status: draft
+Status: approved
 Area: store
 Phases: P03
-Owns: S03-AC-1..S03-AC-24   Depends on: SPEC-01 (synthetic CRM contacts, gazetteer coordinates), SPEC-02 (chunk document content, `embedding_model` value, AC-10, AC-11, AC-12, caller of the dimension guard), SPEC-04 (consumer of both indexes; AC-3, AC-5, AC-13; `search_log` record shape), P00 foundation (Atlas capability test, shared search-visibility wait, email/phone normalisation, geohash), ADR-001, ADR-002, ADR-007, ADR-008, ADR-012
+Owns: S03-AC-1..S03-AC-25   Depends on: SPEC-01 (synthetic CRM contacts, gazetteer coordinates), SPEC-02 (chunk document content, `embedding_model` value, AC-10, AC-11, AC-12, caller of the dimension and embedding-model guards, S02-AC-29 refusal code), SPEC-04 (consumer of both indexes; AC-3, AC-5, AC-13; `search_log` record shape), P00 foundation (Atlas capability test, shared search-visibility wait, email/phone normalisation, geohash), ADR-001, ADR-002, ADR-007, ADR-008, ADR-012
 
 ## Context
 
@@ -15,7 +15,8 @@ asks for index definitions applied by script plus smoke queries that return hits
 
 BLUEPRINT phase P03 makes this concrete for the pet project: idempotent index apply, then a
 wait until queryable; seeding `contacts` from the synthetic CRM; smoke hits for both search
-types; and the dimension guard (D14). The store runs on `mongodb/mongodb-atlas-local` (ADR-008),
+types; and the dimension guard (D14), extended by the embedding-model guard (S03-AC-25,
+Decisions S03-Q3) so vectors from different providers never mix in one index (ADR-007). The store runs on `mongodb/mongodb-atlas-local` (ADR-008),
 one database per provider (`hcs_fake`, `hcs_openai`, ADR-007), queried with pymongo directly
 (ADR-012). mongot is eventually consistent after writes (BLUEPRINT A.6.5), so this area also
 owns the `hcs indexes wait` step that makes writes visible to search before tests and eval run.
@@ -58,7 +59,8 @@ Binding principles for this area:
   chunk is visible to search, per tenant.
 - G4. `hcs seed contacts`: loads the synthetic CRM contacts into `contacts`, normalised so the
   lexical baseline matches exactly and the contact directory can resolve entities.
-- G5. The dimension guard (D14) that ingestion runs before it writes anything.
+- G5. The dimension guard (D14) and the embedding-model guard (S03-AC-25) that ingestion runs
+  before it writes anything.
 - G6. Store guarantees for chunk upsert, shrink-delete, hashes, watermarks, runs, DLQ and
   contact-directory lookups.
 - G7. Smoke queries on the real definitions that return hits for both search types, and that
@@ -78,6 +80,13 @@ Binding principles for this area:
   ADR-008 fallback to a cloud URI needs no change here.
 - Automatic merging of duplicate contacts (DESIGN 2.2 non-goal): planted duplicates are seeded
   as separate contacts.
+- A `--timeout` flag on `hcs indexes apply --wait` or `hcs indexes wait`, and any
+  `hcs indexes status` or `hcs indexes smoke` subcommand: the wait limits stay fixed and the
+  smoke queries stay integration tests (Decisions S03-Q8).
+- An `autocomplete` mapping on `first_name` or `last_name`: the lexical baseline (A.7) uses
+  fuzzy `text` only and its name mappings stay untouched under P1 (Decisions S03-Q9).
+- Writing invalid synthetic contact rows to `dead_letter`: that collection stays reserved for
+  ingestion stages (DESIGN 3.3; Decisions S03-Q6).
 
 ## Actors and data provenance
 
@@ -90,6 +99,7 @@ Binding principles for this area:
 | Synthetic CRM contact rows (names, email, phone, coordinates, tenant, agents) | `hcs synth` output, SPEC-01 | untrusted | Typed and range-checked per field; email and phone normalised with the shared P00 normalisation; stored only as values at fixed paths; invalid rows rejected (S03-AC-16). |
 | Chunk documents written through the ingest store | SPEC-02 pipeline, derived from warehouse text and validated LLM output | untrusted | Written as whole replacement documents keyed only by `chunk_id`; no field value is used as a key, path or operator; shape checks in Edge cases. |
 | `doc_id`, `source`, `run_id`, `stage`, `reason`, hashes, watermark values | SPEC-02 pipeline | untrusted | Stored as values only; lookups use them as equality values on fixed fields. |
+| `embedding_model` values on stored chunks, read by the embedding-model guard | `contact_chunks`, written by the SPEC-02 pipeline | untrusted | Compared by equality with the configured embedder's `<model>@<dims>` identifier; printed only inside the S03-AC-25 refusal message; never used as a key, path or operator. |
 | Tenant of a contact-directory lookup | the document being resolved (SPEC-02, from the source row) | untrusted | Used only as an equality value; every lookup is restricted to that one tenant (S03-AC-21). |
 | Smoke-test fixture chunks and query vectors | integration fixtures using the deterministic hashing fake embedder (A.1) | trusted | Written to an isolated test database; never to `hcs_fake` or `hcs_openai`. |
 
@@ -109,10 +119,10 @@ Binding principles for this area:
 | S03-AC-10 | When `hcs indexes wait` runs, the system shall first wait as in S03-AC-7, then, for each tenant present in `contacts` and in `contact_chunks`, wait until the number of documents that tenant's search through `contacts_search` and `contact_chunks_vec` returns equals that tenant's document count in the collection, and exit non-zero naming the index, tenant, expected and observed counts if that does not happen within 30 seconds per index and tenant. |
 | S03-AC-11 | When an ingest run starts, the system shall read the `numDimensions` of `contact_chunks_vec` from the server and compare it with `HCS_EMBED_DIMS` before reading any source or writing any document. |
 | S03-AC-12 | If the `contact_chunks_vec` `numDimensions` differs from `HCS_EMBED_DIMS` at the start of an ingest run, then the system shall refuse the run, exit with status 2 (the `hcs ingest` refusal code, SPEC-02 S02-AC-29) with a message naming the configured dimensions, the index dimensions and `HCS_DB`, and write nothing to any collection. |
-| S03-AC-13 | When `hcs seed contacts` runs, the system shall write one `contacts` document per valid synthetic contact, keyed by `contact_id`, with `email` in the shared normalised form, `phone` in E.164, `address.location` as a GeoJSON Point with longitude first, and `geohash6` computed from that location, and print the counts read, upserted, rejected and deleted, in total and per tenant. |
+| S03-AC-13 | When `hcs seed contacts` runs on a source with at least one valid row, the system shall write one `contacts` document per valid synthetic contact, keyed by `contact_id`, with `email` in the shared normalised form, `phone` in E.164, `address.location` as a GeoJSON Point with longitude first, and `geohash6` computed from that location, delete every stored contact of a tenant present in the source whose `contact_id` is absent from the source, and print the counts read, upserted, rejected and deleted, in total and per tenant. |
 | S03-AC-14 | When `hcs seed contacts` runs again on the same synthetic output, the system shall leave the set of `contact_id` values, every stored field value and the document count of `contacts` identical to the previous run. |
 | S03-AC-15 | When `hcs seed contacts` reads two or more synthetic contacts with distinct `contact_id` values and similar names or keys (planted duplicates), the system shall store each of them as a separate contact. |
-| S03-AC-16 | If a synthetic contact row lacks `contact_id`, `tenant_id`, `first_name` or `last_name`, has a missing or empty `agent_ids`, has a field of the wrong type, or has coordinates outside latitude -90..90 or longitude -180..180, then the system shall skip that row, count it as rejected with its reason, and continue seeding the remaining rows. |
+| S03-AC-16 | If a synthetic contact row lacks `contact_id`, `tenant_id`, `first_name` or `last_name`, has a missing or empty `agent_ids`, has a field of the wrong type, or has coordinates outside latitude -90..90 or longitude -180..180, then the system shall skip that row, count it as rejected with its reason, continue seeding the remaining rows, and exit with status 0 when at least one row was valid. |
 | S03-AC-17 | The system shall keep at most one `contact_chunks` document per `chunk_id`, enforced by a unique index, so that a retried or repeated upsert of the same chunk replaces the stored document instead of adding one. |
 | S03-AC-18 | When the ingest store upserts the chunks of a document with a new chunk count n, the system shall delete every stored chunk of that `doc_id` whose `ordinal` is n or greater, and keep every other document's chunks unchanged. |
 | S03-AC-19 | If writing some documents' chunks fails within one batch, then the ingest store shall still apply the writes of the other documents in that batch and report each failed `doc_id` with a reason, so that the caller can dead-letter it (AC-12, SPEC-02). |
@@ -121,6 +131,7 @@ Binding principles for this area:
 | S03-AC-22 | When contacts are seeded and visible to search, the system shall return the expected seeded contact from `contacts_search` for each smoke query: a fuzzy name query with two edits (`maxEdits` 2), an `equals` on the normalised email, an `equals` on the E.164 phone, an `equals` on `zip`, an `equals` on `city`, and a `geoWithin` circle of 2000 m around the contact's location; and the `geoWithin` query shall exclude a seeded contact located outside the circle. |
 | S03-AC-23 | When fixture chunks of two tenants and several agents are stored and visible to search, the system shall return, for a `contact_chunks_vec` query whose filter combines `tenant_id` equality, `agent_ids` `$in`, `geohash6` `$in`, `features` `$in` and an `event_date` range, exactly the fixture `chunk_id` values that satisfy every condition, and the `contacts_search` smoke queries run with `tenant_id` `equals` and `agent_ids` `in` inside `compound.filter` shall exclude every contact of the other tenant and of agents outside the list. |
 | S03-AC-24 | When `contact_chunks_vec` is created or updated and documents are written to `contact_chunks`, `ingest_state` and `dead_letter`, the system shall leave the stored `contacts_search` definition unchanged and return the same `contact_id` list, in the same order, for every S03-AC-22 smoke query as before those writes. |
+| S03-AC-25 | If, at the start of an ingest run, `contact_chunks` in `HCS_DB` holds at least one chunk whose `embedding_model` differs from the configured embedder's `<model>@<dims>` identifier, then the system shall refuse the run before reading any source, exit with status 2 (the `hcs ingest` refusal code, SPEC-02 S02-AC-29) with a message naming the configured `embedding_model`, one stored `embedding_model` that differs and `HCS_DB`, and write nothing to any collection. |
 
 ## Diagrams
 
@@ -177,9 +188,10 @@ sequenceDiagram
   H->>A: upsert contacts by contact_id, delete stale
   O->>H: hcs ingest --all (SPEC-02)
   H->>A: read contact_chunks_vec numDimensions (dimension guard)
-  alt dimensions differ
-    H-->>O: refuse, exit non-zero, nothing written
-  else dimensions match
+  H->>A: look for a chunk with another embedding_model (embedding-model guard)
+  alt dimensions or embedding_model differ
+    H-->>O: refuse, exit 2, nothing written
+  else both match
     H->>A: upsert chunks, hashes, watermark, DLQ (ingest store)
   end
   O->>H: hcs indexes wait
@@ -225,10 +237,18 @@ seed contacts: read=240 upserted=238 rejected=2 deleted=0
   rejected: missing agent_id=1 bad coordinates=1
 ```
 
+Seed outcomes (Decisions S03-Q5, S03-Q6): invalid rows are skipped and counted with a reason,
+and the run exits 0 when at least one row is valid (S03-AC-16). When the source has at least
+one valid row, stored contacts of the tenants present in the source whose `contact_id` is
+absent from it are deleted and counted in `deleted=` (S03-AC-13). A missing source, or a source
+with no valid row, exits non-zero and changes nothing, so no tenant is ever emptied by accident.
+Tenants absent from the source are left untouched.
+
 Failure messages (examples; wording free, named values required):
 
 ```text
 error: contact_chunks_vec has numDimensions=1536 but HCS_EMBED_DIMS=512 (HCS_DB=hcs_fake). Use a database per provider or migrate per DESIGN 7.5.
+error: contact_chunks holds embedding_model=text-embedding-3-small@512 but the configured embedder is hashing-v1@512 (HCS_DB=hcs_fake). Use a database per provider or migrate per DESIGN 7.5.
 error: contacts_search not queryable after 120s (last status BUILDING): <server message>
 error: search service not reachable after 30s; run `docker compose up -d --wait`
 ```
@@ -238,11 +258,11 @@ error: search service not reachable after 30s; run `docker compose up -d --wait`
 `HCS_MONGODB_URI`, `HCS_DB`, `HCS_EMBED_DIMS` (default 512), `HCS_EMBED_MODEL`,
 `HCS_MODEL_PROVIDER`, `HCS_DATA_DIR`. The wait limits (120 s per index, 30 s per index and
 tenant, 30 s startup retry) are fixed values from the `mongodb-atlas-search` skill, not
-settings (see S03-Q8).
+settings, and no CLI flag overrides them (Decisions S03-Q8).
 
 ### Synthetic CRM contact (consumed from SPEC-01)
 
-One JSON object per line of `contacts.jsonl`, in the SPEC-01 shape (S03-Q1, resolved). Required
+One JSON object per line of `contacts.jsonl`, in the SPEC-01 shape (Decisions S03-Q1). Required
 per row: `contact_id` (string), `tenant_id` (string), `agent_ids` (non-empty list of strings),
 `first_name`, `last_name` (strings). Optional: `email` (string), `phone` (string), `zip`, `city`
 (strings, gazetteer canonical spelling), and `address` with `street`, `neighbourhood` (strings)
@@ -366,7 +386,7 @@ equal to `doc_id + ":" + ordinal` (DESIGN A5); `ordinal` present for shrink-dele
 plus `contact_ids` per D10. The `links[].method` values and the `embedding_model` format are
 SPEC-02's; the values above are illustrative.
 
-### `ingest_state` documents (S03-Q2, resolved with SPEC-02 Contracts 9)
+### `ingest_state` documents (Decisions S03-Q2, aligned with SPEC-02 Contracts 9)
 
 ```json
 { "_id": "doc:showing_notes:84213", "kind": "doc", "doc_id": "showing_notes:84213", "tenant_id": "brk_017", "content_hash": "<sha256 hex>", "last_run_id": "<run_id>" }
@@ -427,8 +447,18 @@ Described as behaviour; exact signatures are fixed in the P00 ports and aligned 
 Input: the configured `HCS_EMBED_DIMS` and the server's current `contact_chunks_vec`
 definition. Output: pass, or a refusal that names configured dimensions, index dimensions and
 `HCS_DB` (S03-AC-11, S03-AC-12). When the index is missing, `hcs ingest` refuses with exit 2
-and a hint to run `hcs indexes apply --wait` (SPEC-02 S02-AC-29; S03-Q4, resolved). Behaviour
-when existing chunks carry another `embedding_model`: S03-Q3.
+and a hint to run `hcs indexes apply --wait` (SPEC-02 S02-AC-29; Decisions S03-Q4).
+
+### Embedding-model guard (consumed by SPEC-02 at the start of `hcs ingest`)
+
+Input: the configured embedder's `embedding_model` identifier (`<model>@<dims>`, format owned
+by SPEC-02 S02-AC-27) and the `embedding_model` values already stored in `contact_chunks` of
+`HCS_DB`. Output: pass when `contact_chunks` is empty or every stored chunk carries the
+configured identifier; otherwise a refusal with exit 2 that names the configured value, one
+differing stored value and `HCS_DB`, before any source is read and with nothing written
+(S03-AC-25; Decisions S03-Q3, which also answers SPEC-02 S02-Q12). It runs together with the
+dimension guard; both must pass. The remedy is a database per provider (ADR-007) or the
+DESIGN 7.5 migration.
 
 ## Edge cases
 
@@ -438,7 +468,9 @@ when existing chunks carry another `embedding_model`: S03-Q3.
 | Second `hcs indexes apply` with no changes | Both `unchanged`; no rebuild; with `--wait`, returns as soon as both report READY (S03-AC-4). |
 | Committed definition changed (for example a new filter field) | `updated`; the old definition stays queryable while the new one builds; `--wait` waits for READY, not only `queryable` (S03-AC-5, S03-AC-7). |
 | `HCS_EMBED_DIMS` changed for an existing database | apply refuses, index untouched (S03-AC-6); ingest refuses (S03-AC-12). The remedy is another `HCS_DB` or the DESIGN 7.5 migration. |
-| `HCS_DB` of the other provider with the same dimensions | Dimension guard passes; mixing is prevented only by S03-Q3 (default: refuse on a different `embedding_model`). |
+| `HCS_DB` of the other provider with the same dimensions | Dimension guard passes; the embedding-model guard finds stored chunks with the other `embedding_model` and refuses with exit 2, naming both values and `HCS_DB`; nothing written (S03-AC-25). |
+| Same provider, same dimensions, but a different model id (for example `HCS_EMBED_MODEL` changed) | Refused by the embedding-model guard (S03-AC-25); the remedy is another `HCS_DB` or the DESIGN 7.5 migration. |
+| Empty `contact_chunks` (first ingest) | Embedding-model guard passes; only the dimension guard applies. |
 | Ingest started before `hcs indexes apply` | Refuse with exit 2 and a message to run `hcs indexes apply --wait`; nothing written (SPEC-02 S02-AC-29). |
 | Unmanaged search index present on `contacts` or `contact_chunks` | Left untouched and not reported (S03-AC-5). |
 | Two `hcs indexes apply` runs at once | The loser of a create race re-reads the index and reports `unchanged` or `updated`, never an error for "already exists". |
@@ -449,18 +481,18 @@ when existing chunks carry another `embedding_model`: S03-Q3.
 | Empty `contacts` or `contact_chunks` for a tenant | That tenant has nothing to wait for; the line prints `0/0`. |
 | More chunks for one tenant than the `$vectorSearch` candidate ceiling (10000) | The visibility check probes with the embeddings of the most recently written chunks and requires their `chunk_id`s in the results, instead of a full count (`mongodb-atlas-search` skill section 8). |
 | Synthetic contacts source missing | `hcs seed contacts` exits non-zero and changes nothing. |
-| Synthetic contacts source with zero valid rows | Exits non-zero and changes nothing; stale-contact deletion never empties a tenant by accident (S03-Q5). |
-| Contact row with empty `agent_ids`, missing `tenant_id` or names, wrong types, out-of-range coordinates | Rejected with a counted reason; the rest are seeded (S03-AC-16, S03-Q6). |
+| Synthetic contacts source with zero valid rows | Exits non-zero and changes nothing; stale-contact deletion never empties a tenant by accident (Decisions S03-Q5). |
+| Contact row with empty `agent_ids`, missing `tenant_id` or names, wrong types, out-of-range coordinates | Rejected with a counted reason, not written to `dead_letter`; the rest are seeded and the run exits 0 (S03-AC-16, Decisions S03-Q6). |
 | Same `contact_id` twice in the source | The first row in source order is seeded; later rows are rejected as `duplicate contact_id`. |
 | Planted duplicate contacts (distinct ids, similar names or keys) | Stored separately (S03-AC-15). |
 | Contact without coordinates | Stored without `address.location` and `geohash6`; never matched by `geoWithin` or a geohash6 candidate lookup; still found by name, email or phone. |
 | Contact with email in mixed case or phone in a local format | Stored normalised; the S03-AC-22 email and phone smoke queries match the normalised value. |
-| Re-seed after synth with a different seed | Contacts not in the new source are deleted and counted (S03-Q5 default); chunks linked to them are not touched (re-ingest re-links). |
+| Re-seed after synth with a different seed | Contacts of the source's tenants that are not in the new source are deleted and counted in `deleted=` (S03-AC-13, Decisions S03-Q5); contacts of tenants absent from the source are kept; chunks linked to deleted contacts are not touched (re-ingest re-links). |
 | Chunk whose `event_date` is not a date, or whose `agent_ids` is empty | The ingest store reports that `doc_id` as failed with a reason (S03-AC-19); SPEC-02 dead-letters it (D8, AC-12). |
 | Chunk whose `embedding` length differs from the index dimensions | Reported as failed for its `doc_id`; the guard (S03-AC-12) makes this unreachable in a normal run. |
 | Document shrank from 3 chunks to 1 | Ordinals 1 and 2 of that `doc_id` are deleted; other documents untouched (S03-AC-18). |
 | Partial bulk failure | Other documents' writes are kept; failed ones reported (S03-AC-19); hashes are committed only for written documents. |
-| Same DLQ triple written twice within a run | One record (S03-Q2 uniqueness). |
+| Same DLQ triple written twice within a run | One record (Decisions S03-Q2 uniqueness). |
 | Email or phone that exists only in another tenant | Contact directory returns nothing for this tenant (S03-AC-21). |
 | Cross-tenant and restricted-agent scope in smoke queries | Other tenant's and other agents' contacts and chunks excluded inside the index (S03-AC-23). |
 | Semantic flag off (`HCS_SEMANTIC_ENABLED=false`) | No effect on this area: collections and indexes stay; nothing has to be reverted to roll back (DESIGN 7.4, AC-13 owned by SPEC-04). |
@@ -474,6 +506,7 @@ when existing chunks carry another `embedding_model`: S03-Q3.
 | `doc_id`, `source`, `run_id`, hashes, watermarks, DLQ `reason` | stored as given | equality lookups on fixed fields only | interpreted as a key or operator; a DLQ record carrying source text | S03-AC-20, Contracts `dead_letter` |
 | Tenant of a contact-directory lookup | none | must be a string | omitted from a lookup; widened to several tenants | S03-AC-21 |
 | Search-index metadata from the server | none | status and `numDimensions` read from known fields; a missing field counts as "not ready" or "mismatch" | trusted over the committed definition when deciding `unchanged` | S03-AC-4, S03-AC-6, S03-AC-8, S03-AC-12 |
+| `embedding_model` on stored chunks | none | equality comparison with the configured identifier only; a chunk without `embedding_model` counts as "differs" | used as a key, path or operator; a stored value accepted as the configured model | S03-AC-25 |
 
 No query text, request body or LLM output enters this area. SEC-P2 (scope from the auth
 context) is enforced by SPEC-04; this spec makes it enforceable inside the index by mapping
@@ -482,24 +515,23 @@ S03-AC-23). SEC-P3, SEC-UI and D6 do not apply here: no LLM call, no UI, no expl
 
 ## [NEEDS CLARIFICATION]
 
-| # | Question | Proposed default | Affects |
-|---|---|---|---|
-| S03-Q3 | Should the dimension guard also refuse when stored chunks carry an `embedding_model` different from the configured model and dimensions (for example, openai vectors written into `hcs_fake` at the same 512 dimensions)? Options: (a) dimensions only, as D14 states; (b) dimensions plus a check of the `embedding_model` on existing chunks. | (b): also refuse, naming both `embedding_model` values; this enforces ADR-007 "vectors from different providers never mix in one index". If accepted it becomes S03-AC-25. Same question as SPEC-02 S02-Q12; one answer applies to both. | S03-AC-11, S03-AC-12, SPEC-02 |
-| S03-Q5 | When `hcs seed contacts` runs on a source that no longer contains some stored contacts (synth re-run with another seed), are those contacts deleted? Options: (a) delete contacts of the seeded tenants that are absent from the source, and print `deleted=`; (b) never delete. | (a), but only when the source has at least one valid row, so an empty or missing source never wipes a tenant. | S03-AC-13, S03-AC-14 |
-| S03-Q6 | How are invalid synthetic contact rows handled? Options: (a) skip, count with reason, continue, exit 0; (b) abort the whole seed with exit non-zero; (c) write them to `dead_letter`. | (a). `dead_letter` stays reserved for ingestion stages (DESIGN 3.3); a non-zero exit is kept for a missing or wholly invalid source. | S03-AC-16 |
-| S03-Q8 | UX opportunity: a `--timeout` flag on `hcs indexes apply --wait` and `hcs indexes wait`, and an `hcs indexes status` or `hcs indexes smoke` subcommand that prints index state and runs the smoke queries. Both would need P00 to add the flags to the CLI. | Out of scope: fixed limits (120 s, 30 s) and smoke queries as integration tests only. | S03-AC-7..S03-AC-10 |
-| S03-Q9 | UX opportunity: an `autocomplete` mapping on `first_name` and `last_name` (DESIGN 2.1 mentions "fuzzy, autocomplete") for search-as-you-type. | Out of scope: the lexical baseline (A.7) uses fuzzy `text` only, and changing name mappings would touch P1. | S03-AC-1 |
+None: every item was answered by the user and is recorded under Decisions.
 
-### Resolved in cross-spec review
+## Decisions
 
-These items are settled by BLUEPRINT or by a contract in another spec; the IDs are kept so references stay valid.
+IDs are kept so references from this and other specs stay valid.
 
-| # | Resolution |
+| ID | Decision |
 |---|---|
-| S03-Q1 | SPEC-01 writes `contacts.jsonl` (JSON Lines) in the shape of SPEC-01 Contracts "Contacts file"; Contracts "Synthetic CRM contact" now follows it. |
-| S03-Q2 | Option (a), aligned with SPEC-02 Contracts 9: `kind` plus a deterministic `_id` per kind; the run record holds `retry_of`, `run_upper_bound` and per-source `windows`; `dead_letter` is unique on (`run_id`, `stage`, `doc_id`) for non-null `doc_id`. |
-| S03-Q4 | Decided by SPEC-02 S02-AC-29: a missing `contact_chunks_vec` refuses the ingest run with exit 2 before any row is read, and the message says to run `hcs indexes apply --wait`. |
-| S03-Q7 | Answered by BLUEPRINT's phase DAG: P03 owns "related integration tests" only, so every S03 criterion is evidenced by `integration` tests. |
+| S03-Q1 | SPEC-01 writes `contacts.jsonl` (JSON Lines) in the shape of SPEC-01 Contracts "Contacts file"; Contracts "Synthetic CRM contact" follows it. |
+| S03-Q2 | `ingest_state` uses `kind` plus a deterministic `_id` per kind, aligned with SPEC-02 Contracts 9; the run record holds `retry_of`, `run_upper_bound` and per-source `windows`; `dead_letter` is unique on (`run_id`, `stage`, `doc_id`) for non-null `doc_id`. |
+| S03-Q3 | Embedding-model guard accepted (same answer as SPEC-02 S02-Q12 option (a)): besides the D14 dimension guard, ingest refuses with exit 2 when stored chunks carry an `embedding_model` other than the configured `<model>@<dims>`, naming both values and `HCS_DB`, writing nothing. Enforces ADR-007 "vectors from different providers never mix in one index". New criterion S03-AC-25. |
+| S03-Q4 | Per SPEC-02 S02-AC-29: a missing `contact_chunks_vec` refuses the ingest run with exit 2 before any row is read, and the message says to run `hcs indexes apply --wait`. |
+| S03-Q5 | Re-seed deletes stored contacts of the tenants present in the source whose `contact_id` is absent from it and prints them in `deleted=`, but only when the source has at least one valid row; a missing or wholly invalid source changes nothing (S03-AC-13, Contracts "Seed outcomes"). |
+| S03-Q6 | Invalid synthetic contact rows are skipped, counted with a reason, and the seed continues and exits 0; they are never written to `dead_letter`, which stays reserved for ingestion stages; a missing or wholly invalid source exits non-zero (S03-AC-16). |
+| S03-Q7 | Per BLUEPRINT's phase DAG, P03 owns "related integration tests" only, so every S03 criterion is evidenced by `integration` tests. |
+| S03-Q8 | Out of scope: no `--timeout` flag and no `hcs indexes status` or `hcs indexes smoke` subcommand; the wait limits stay fixed (120 s, 30 s) and the smoke queries stay integration tests (Non-goals). |
+| S03-Q9 | Out of scope: no `autocomplete` mapping on `first_name` or `last_name`; the lexical baseline (A.7) keeps fuzzy `text` only (P1; Non-goals). |
 
 ## Traceability
 
@@ -517,10 +549,10 @@ These items are settled by BLUEPRINT or by a contract in another spec; the IDs a
 | S03-AC-10 | BLUEPRINT A.6.5, "Key risks" (mongot lag); ADR-008; skill section 8 | `test_s03_ac10_*` | integration |
 | S03-AC-11 | BLUEPRINT D14; ADR-007 | `test_s03_ac11_*` | integration |
 | S03-AC-12 | BLUEPRINT D14, P03 "dimension guard"; ADR-007 | `test_s03_ac12_*` | integration |
-| S03-AC-13 | BLUEPRINT P03 "seeding", A.7; DESIGN 3.2 A8, 3.3; ADR-002, ADR-009 | `test_s03_ac13_*` | integration |
+| S03-AC-13 | BLUEPRINT P03 "seeding", A.7; DESIGN 3.2 A8, 3.3; ADR-002, ADR-009; Decisions S03-Q5 | `test_s03_ac13_*` | integration |
 | S03-AC-14 | constitution P4; BLUEPRINT A.10 | `test_s03_ac14_*` | integration |
 | S03-AC-15 | DESIGN 5 phase 0 (planted duplicates), 2.2 non-goal (no automatic merging) | `test_s03_ac15_*` | integration |
-| S03-AC-16 | DESIGN 2.5; BLUEPRINT D8 (agent required); security skill (operator injection) | `test_s03_ac16_*` | integration |
+| S03-AC-16 | DESIGN 2.5, 3.3 (`dead_letter` for ingestion stages); BLUEPRINT D8 (agent required); security skill (operator injection); Decisions S03-Q6 | `test_s03_ac16_*` | integration |
 | S03-AC-17 | DESIGN A5, A10; constitution P4; skill section 7 | `test_s03_ac17_*` | integration |
 | S03-AC-18 | DESIGN A10 shrink-delete; BLUEPRINT P02a acceptance "shrink-delete" | `test_s03_ac18_*` | integration |
 | S03-AC-19 | DESIGN A10, AC-12; skill section 7 (unordered bulk, error index to doc) | `test_s03_ac19_*` | integration |
@@ -529,6 +561,7 @@ These items are settled by BLUEPRINT or by a contract in another spec; the IDs a
 | S03-AC-22 | DESIGN 5 phase 2 "smoke queries return hits", B4; BLUEPRINT A.6.4, A.7 | `test_s03_ac22_*` | integration |
 | S03-AC-23 | BLUEPRINT P03 "smoke hits for both search types", A.6.3, A.6.4; constitution P2; AC-5 filter fields | `test_s03_ac23_*` | integration |
 | S03-AC-24 | DESIGN 7 step 1 "lexical search is unchanged"; constitution P1; supports AC-13 (SPEC-04) | `test_s03_ac24_*` | integration |
+| S03-AC-25 | ADR-007 (vectors from different providers never mix in one index); BLUEPRINT D14; SPEC-02 S02-AC-27 (`embedding_model` format), S02-AC-29 (exit 2), S02-Q12; Decisions S03-Q3 | `test_s03_ac25_*` | integration |
 
 ## Verification
 
@@ -549,10 +582,10 @@ All recipes assume `docker compose up -d --wait`. Coverage check for any criteri
 | S03-AC-10 | `uv run pytest -m integration -q -k s03_ac10`: insert, replace and delete documents, then the wait converges and per-tenant counts match; in `make e2e`, `uv run hcs indexes wait` prints `searchable n/n` lines before `pytest -m integration`. |
 | S03-AC-11 | `uv run pytest -m integration -q -k s03_ac11`: the guard reads `numDimensions` before any collection is touched (a spy store records no reads or writes before the check). |
 | S03-AC-12 | `uv run pytest -m integration -q -k s03_ac12`; after P02b, `HCS_EMBED_DIMS=256 uv run hcs ingest --all` against a 512 database exits non-zero naming 256, 512 and `HCS_DB`, and collection counts and `ingest_state` are unchanged. |
-| S03-AC-13 | `uv run pytest -m integration -q -k s03_ac13`; `uv run hcs seed contacts` after `hcs synth --seed 42` prints the totals and per-tenant lines; a sampled contact has normalised email, E.164 phone, `[lng, lat]` coordinates and a matching `geohash6`. |
+| S03-AC-13 | `uv run pytest -m integration -q -k s03_ac13`; `uv run hcs seed contacts` after `hcs synth --seed 42` prints the totals and per-tenant lines; a sampled contact has normalised email, E.164 phone, `[lng, lat]` coordinates and a matching `geohash6`; re-seeding a fixture source with one contact removed prints `deleted=1` and leaves contacts of tenants absent from the source untouched; a fixture source with no valid row exits non-zero and the `contacts` count is unchanged. |
 | S03-AC-14 | `uv run pytest -m integration -q -k s03_ac14`: seed twice, then the sorted export of all contacts (excluding `_id`) is identical and `deleted=0`. |
 | S03-AC-15 | `uv run pytest -m integration -q -k s03_ac15`: every planted duplicate listed in the SPEC-01 manifest is a separate `contacts` document. |
-| S03-AC-16 | `uv run pytest -m integration -q -k s03_ac16`: fixture rows with empty `agent_ids`, with an object in `email`, or with latitude 91 are rejected with reasons; valid rows are seeded. |
+| S03-AC-16 | `uv run pytest -m integration -q -k s03_ac16`: fixture rows with empty `agent_ids`, with an object in `email`, or with latitude 91 are rejected with reasons; valid rows are seeded; the run exits 0 and `dead_letter` gains no record. |
 | S03-AC-17 | `uv run pytest -m integration -q -k s03_ac17`: upserting the same chunk twice leaves one document; a direct duplicate insert is rejected by the unique index. |
 | S03-AC-18 | `uv run pytest -m integration -q -k s03_ac18`: upsert 3 chunks, then 1 for the same `doc_id`; only ordinal 0 remains and another document's chunks are unchanged. |
 | S03-AC-19 | `uv run pytest -m integration -q -k s03_ac19`: a batch with one invalid chunk (string `event_date`) reports that `doc_id` with a reason and stores the other documents' chunks. |
@@ -561,3 +594,4 @@ All recipes assume `docker compose up -d --wait`. Coverage check for any criteri
 | S03-AC-22 | `uv run pytest -m integration -q -k s03_ac22`: after seed and the visibility wait, each of the six smoke queries returns the expected `contact_id`; the out-of-circle contact is absent. |
 | S03-AC-23 | `uv run pytest -m integration -q -k s03_ac23`: fixture chunks embedded with the hashing fake embedder in an isolated database; the combined filter returns exactly the expected `chunk_id`s; the scoped lexical queries return no other-tenant or other-agent contact. |
 | S03-AC-24 | `uv run pytest -m integration -q -k s03_ac24`: record the smoke-query results and the `contacts_search` definition, create and update `contact_chunks_vec`, write chunks, `ingest_state` and `dead_letter` documents, wait, then compare: identical. In `make e2e`, the lexical curl checks after `hcs ingest --all` match those before it. |
+| S03-AC-25 | `uv run pytest -m integration -q -k s03_ac25`: in an isolated database holding fixture chunks with `embedding_model` `text-embedding-3-small@512`, an ingest run configured with the fake embedder (`hashing-v1@512`) exits 2 naming both values and `HCS_DB`, a spy source records no reads, and every collection count and `ingest_state` are unchanged; with an empty `contact_chunks`, or chunks carrying `hashing-v1@512`, the guard passes. |
