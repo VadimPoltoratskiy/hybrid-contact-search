@@ -1261,9 +1261,23 @@ that needs it, so the conftest loads before P00-T5..T9 exist and P00-T12 depends
     - `test_s00_ac5_search_index_queryable`.
     - `test_s00_ac5_create_on_missing_collection` [verify]: record whether
       `create_search_index` on a missing collection fails.
-    - `test_s00_ac5_update_definition_reaches_ready`: `update_search_index` adds a filter field.
-      Observe the status transitions, then `READY` with the new field in `latestDefinition`.
-      Record the `latestDefinition` shape and the `numDimensions` location.
+    - `test_s00_ac5_update_definition_reaches_ready`: on a `type="search"` index,
+      `update_search_index` adds a field in place. Observe the status transitions, then
+      `READY` with the new field in `latestDefinition`.
+    - `test_s00_ac5_vector_drop_recreate_reaches_ready`: the ADR-008 "Decision update
+      (2026-11-29)" rule for `vectorSearch` indexes. It starts from a `READY` vector index
+      without an `intent` filter, and filtering on `intent` raises `OperationFailure`. It then
+      calls `drop_search_index`, polls `list_search_indexes` until the name is gone, and calls
+      `create_search_index` with the same name and an extra `intent` filter field. It polls
+      until `READY`, `queryable` and `latestDefinition` holds exactly the new field paths, with
+      `numDimensions` unchanged. After `wait_until_searchable`, an `intent $eq` filter returns
+      exactly the matching documents. It records the drop and recreate timings and statuses,
+      the `latestDefinition` shape and the `numDimensions` location.
+    - `test_s00_ac5_vector_update_in_place_rejected` [verify]: `update_search_index` on a
+      `vectorSearch` index raises `OperationFailure`. It records code, codeName and errmsg
+      (code 2 `BadValue` on 8.0.38), and the index stays `READY`, queryable and unchanged.
+      When a newly pinned image accepts the update, this test fails so that ADR-008 and P03
+      `apply_indexes` are revisited.
     - `test_s00_ac5_vector_filter_in_array_date_range_and`: `$vectorSearch` with
       `filter: {$and: [tenant $eq, agent_ids $in, features $in, geohash6 $in, event_date $gte/$lte]}`
       returns exactly the expected chunk ids, which are computed from the fixture data in
@@ -1314,16 +1328,21 @@ that needs it, so the conftest loads before P00-T5..T9 exist and P00-T12 depends
 - Skills: mongodb-atlas-search, python-architecture, security
 - Acceptance:
   - S00-AC-5: every `test_s00_ac5_*` passes against the pinned image. The [verify]
-    observations are reported in the handback. The handback lists both P03 inputs explicitly:
-    the startup-retry `OperationFailure` codes/codeNames (or "none observed") from
+    observations are reported in the handback. A `vectorSearch` definition change is proved
+    by drop and recreate (`test_s00_ac5_vector_drop_recreate_reaches_ready`), not by an
+    in-place update. The in-place rejection is recorded and asserted by
+    `test_s00_ac5_vector_update_in_place_rejected` (ADR-008 "Decision update (2026-11-29)").
+    `search` indexes are still proved by an in-place update. The handback lists both P03
+    inputs explicitly: the startup-retry `OperationFailure` codes/codeNames (or "none observed") from
     `test_s00_ac5_startup_retry_codes`, and the duplicate-index code/codeName from
     `test_s00_ac5_duplicate_index_error_code`.
   - S00-AC-9: the fail-not-skip test passes.
   - If any A.6 assertion fails, stop at S3 and revisit ADR-008 (BLUEPRINT).
 - Test command: `docker compose up -d --wait && uv run pytest -q -m integration tests/integration/test_atlas_capabilities.py -rA`
 - Known gotchas:
-  - Wait for `queryable` and `READY`, not only `queryable`. After an update, the old definition
-    stays queryable while the new one builds.
+  - Wait for `queryable` and `READY`, not only `queryable`. After an in-place update of a
+    `search` index, the old definition stays queryable while the new one builds. A recreated
+    `vectorSearch` index cannot be queried until it is `READY` again.
   - The security filter is operators inside `compound.filter`, never `$match` after `$search`.
   - `$search` and `$vectorSearch` must be the first stage.
   - A wrong index name returns zero documents and no error, so always assert on hits.

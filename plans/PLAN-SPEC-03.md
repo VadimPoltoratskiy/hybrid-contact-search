@@ -206,11 +206,24 @@ Internal functions take these as keyword parameters with these defaults, so test
          - missing: `create_search_index(SearchIndexModel(definition=..., name=..., type=kind))`,
            giving `created`;
          - `definitions_match`: `unchanged`, with no update call;
-         - otherwise: `update_search_index(name, definition)`, giving `updated` (S03-AC-3,
-           S03-AC-4, S03-AC-5).
+         - otherwise, for `contacts_search` (type `search`): `update_search_index(name, definition)`
+           in place, giving `updated` (S03-AC-3, S03-AC-4, S03-AC-5);
+         - otherwise, for `contact_chunks_vec` (type `vectorSearch`): drop and recreate under
+           the same name, giving `updated`. atlas-local 8.0.38 rejects `update_search_index`
+           on a `vectorSearch` index (ADR-008 "Decision update (2026-11-29)"). The steps are:
+           1. `drop_search_index(name)`;
+           2. poll `list_search_indexes(name)` until the name is gone (at most `APPLY_WAIT_S`;
+              on timeout, raise `IndexNotReady` naming the index and its last status);
+           3. `create_search_index(SearchIndexModel(definition=..., name=..., type="vectorSearch"))`.
+
+           Waiting until the recreated index is queryable is `wait_ready(desired=...)` (T2),
+           which `apply --wait` always runs. This path is reached only after the step 2
+           dimension check has passed, so a `numDimensions` change is never recreated (D14).
       4. Create race: if create raises `OperationFailure` because the index already exists, it
          re-lists and reports `unchanged` or `updated`, never an error.
-      5. It never calls `drop_search_index` and never touches documents or unmanaged indexes.
+      5. It calls `drop_search_index` only in the `contact_chunks_vec` definition-change branch
+         above: never for `contacts_search`, never on a dimension mismatch, and never for an
+         unchanged index. It never touches documents or unmanaged indexes.
     - `async read_vector_dims(db) -> int | None`: returns `None` when the collection or the index is
       missing. `ingest_store` reuses it (T3).
     - Exceptions: `DimensionMismatch`, `SearchServiceUnavailable` and `IndexNotReady` (used in T2).
@@ -253,13 +266,31 @@ Internal functions take these as keyword parameters with these defaults, so test
     2. Creates an unmanaged search index `unmanaged_probe` on `contacts`.
     3. Applies with a desired vec definition that has an extra filter path (`beds`).
 
-    Expected:
-    - the vec index reports `updated` and reaches READY with `beds` in `latestDefinition`;
-    - document counts, secondary index names and `unmanaged_probe` are unchanged.
+    Expected (definition change applied idempotently; vector: drop and recreate, ADR-008
+    "Decision update (2026-11-29)"):
+    - the vec index reports `updated`, and after `wait_ready(desired=...)` it is `READY` and
+      `queryable` with `beds` in `latestDefinition` and `numDimensions` unchanged;
+    - a `$vectorSearch` with a `beds` filter returns the matching seeded chunk after
+      `wait_until_searchable`;
+    - a `CommandListener` records `dropSearchIndex` then `createSearchIndexes` for
+      `contact_chunks_vec` and no `updateSearchIndex` for it. It records no
+      `updateSearchIndex`, `dropSearchIndex` or `createSearchIndexes` on `contacts`, so
+      `contacts_search` and `unmanaged_probe` are untouched;
+    - document counts, secondary index names and `unmanaged_probe` are unchanged;
+    - a second apply with the same desired definitions reports `unchanged` twice and issues
+      no drop, create or update.
+
+    A second case changes the `contacts_search` desired definition (an extra token field).
+    That index reports `updated` through one `updateSearchIndex` command, no
+    `dropSearchIndex` is recorded, and it reaches `READY` with the new field.
 
     Tests:
-    - `test_s03_ac5_changed_definition_updated_in_place`;
-    - offline `test_s03_ac5_definitions_match_detects_extra_and_missing_field`.
+    - `test_s03_ac5_vector_definition_change_drop_recreated`;
+    - `test_s03_ac5_search_definition_change_updated_in_place`;
+    - offline `test_s03_ac5_definitions_match_detects_extra_and_missing_field`;
+    - offline `test_s03_ac5_vector_change_drops_then_creates_after_gone`: a scripted collection
+      lists the old index twice after the drop and then nothing. The test asserts the call
+      order drop, list until gone, then create, and that `update_search_index` is never called.
   - **S03-AC-6**: with an existing 512 index, `apply_indexes(dims=256)` raises `DimensionMismatch`.
     Its message names `512`, `256`, the test `HCS_DB` name, and "separate database" or
     "DESIGN 7.5". The listed index still reports 512, and `contacts_search` gets no update
@@ -385,8 +416,11 @@ Internal functions take these as keyword parameters with these defaults, so test
     (no Docker needed). Only if Open question 2 is approved: `uv run pytest -q tests/unit/store -k "s03_ac7 or s03_ac8"`.
   - `docker compose up -d --wait && uv run pytest -q -m integration tests/integration/test_store_wait.py -k "s03_ac7 or s03_ac8 or s03_ac10"`
 - Known gotchas:
-  - After `update_search_index` the old definition stays queryable while the new one builds.
-    Wait for `READY` and the new `latestDefinition`, not only `queryable`.
+  - After `update_search_index` on `contacts_search`, the old definition stays queryable while
+    the new one builds. Wait for `READY` and the new `latestDefinition`, not only `queryable`.
+    `contact_chunks_vec` is dropped and recreated on a definition change (ADR-008 "Decision
+    update (2026-11-29)"), so it cannot be queried until `READY` again. `wait_ready` keeps
+    polling while the index is briefly `PENDING`, and reports `MISSING` only on timeout.
   - mongot lag is the main source of flaky tests. Always use the helper and never a fixed sleep.
   - Cosine similarity cannot index zero-magnitude vectors, and such chunks never become
     searchable. Fixtures must use HashingEmbedder vectors on non-empty text, never `[0.0]*dims`.
@@ -933,7 +967,7 @@ Internal functions take these as keyword parameters with these defaults, so test
 | S03-AC-2 | T1 | `test_s03_ac2_*` | integration + offline (unmarked) |
 | S03-AC-3 | T1, T6 | `test_s03_ac3_*` | integration |
 | S03-AC-4 | T1, T6 | `test_s03_ac4_*` | integration + offline |
-| S03-AC-5 | T1 | `test_s03_ac5_*` | integration + offline |
+| S03-AC-5 | T1 (vector: drop and recreate, ADR-008 decision update) | `test_s03_ac5_*` | integration + offline |
 | S03-AC-6 | T1, T6 | `test_s03_ac6_*` | integration |
 | S03-AC-7 | T2, T6 | `test_s03_ac7_*` | integration |
 | S03-AC-8 | T2, T6 | `test_s03_ac8_*` | integration + offline |

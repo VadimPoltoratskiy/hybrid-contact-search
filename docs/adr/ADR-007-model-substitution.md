@@ -30,3 +30,27 @@ embedding models are cheaper and support reduced dimensions. Tests must be offli
 - Eval reports name provider and model; fake results are not claimed as OpenAI quality (P7).
 - Vectors from different providers never mix in one index.
 - A model change follows DESIGN §7.5: new vector field and index, re-embed, switch reads.
+
+## Verified at P00 (2026-11-29)
+- Pins (`pyproject.toml`, `uv.lock`): `langchain-core==1.8.0`, `langchain-openai==1.8.0`,
+  `langchain-text-splitters==1.1.3`; transitive `openai` 3.60.0, `tiktoken` 0.14.0.
+- Chat model default: `HCS_CHAT_MODEL=gpt-4.1-mini` (`config.py` `chat_model`, `.env.example`).
+  Kept as planned but **not yet confirmed against the live API** (P00 is offline); confirm on
+  the optional live run and amend this section. `temperature=0` is sent unless the model name
+  starts with `o1`, `o3`, `o4` or `gpt-5` (`_supports_temperature` in
+  `adapters/openai_models.py`).
+- Embeddings default unchanged: `text-embedding-3-small`, `HCS_EMBED_DIMS=512`. Parse timeouts
+  200 ms (fake) and 1500 ms (openai), as decided.
+- `with_structured_output(dict, method="function_calling", include_raw=True)` returns
+  `{"raw", "parsed", "parsing_error"}`. `parsed` is a plain dict that keeps extra keys, so
+  domain validation must drop or reject them. With no tool call, `parsed` and `parsing_error`
+  are both `None`. With malformed arguments, `parsed` is `None` and the raw string is in
+  `raw.invalid_tool_calls[0]["args"]`. It binds exactly one tool with a forced `tool_choice` and
+  `parallel_tool_calls=False`. Verified offline through a `ChatOpenAI` subclass.
+- Errors: chat raises LangChain's `OpenAIConnectionError` (a subclass of
+  `openai.APIConnectionError`), and embeddings raise `openai.APIConnectionError` directly.
+  Catching `openai.APIError` in the adapter covers both.
+- `import langchain_openai` loads the `tiktoken` module, but no BPE download happens while
+  `check_embedding_ctx_length=False`. The fake container and the import of
+  `contact_search.adapters.openai_models` load none of `langchain_openai`, `openai` or
+  `tiktoken` (asserted by tests).

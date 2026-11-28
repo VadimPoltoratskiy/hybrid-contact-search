@@ -111,7 +111,7 @@ Binding principles for this area:
 | S03-AC-2 | The system shall define the `contact_chunks_vec` index (type `vectorSearch`) on `contact_chunks` with one `vector` field on `embedding` using `cosine` similarity and `numDimensions` equal to `HCS_EMBED_DIMS` at apply time, plus `filter` fields on exactly `tenant_id`, `agent_ids`, `zip`, `city`, `neighbourhood`, `geohash5`, `geohash6`, `property_type`, `features`, `intent` and `event_date`. |
 | S03-AC-3 | When `hcs indexes apply` runs, the system shall create each missing managed collection (`contacts`, `contact_chunks`, `ingest_state`, `dead_letter`, `search_log`) and its secondary indexes, create each missing managed search index, and print one line per managed search index, `contacts_search` first, naming the collection, the index and one status of `created`, `updated` or `unchanged`. |
 | S03-AC-4 | When `hcs indexes apply` runs and a managed search index already holds the desired definition, ignoring fields the server adds by default, the system shall report it `unchanged` and issue no update for it. |
-| S03-AC-5 | When `hcs indexes apply` runs and a managed search index holds a definition that differs from the desired one in anything other than the vector `numDimensions`, the system shall update that index in place, report it `updated`, and leave all documents, secondary indexes and unmanaged search indexes untouched. |
+| S03-AC-5 | When `hcs indexes apply` runs and a managed search index holds a definition that differs from the desired one in anything other than the vector `numDimensions`, the system shall apply the desired definition to that index idempotently (`contacts_search`: in-place update; `contact_chunks_vec`: drop and recreate under the same name, Decisions S03-Q10), report it `updated`, and leave all documents, secondary indexes and unmanaged search indexes untouched. |
 | S03-AC-6 | If `hcs indexes apply` finds an existing `contact_chunks_vec` whose `numDimensions` differs from `HCS_EMBED_DIMS`, then the system shall leave that index unchanged and exit non-zero with a message naming both dimension values and `HCS_DB`, and stating that a dimension change needs a separate database or the DESIGN 7.5 migration. |
 | S03-AC-7 | Where `--wait` is given to `hcs indexes apply`, the system shall exit 0 only after both managed search indexes report `queryable` true and status `READY`, printing the elapsed time for each. |
 | S03-AC-8 | If a managed search index reports status `FAILED`, or is not both `queryable` and `READY` within 120 seconds of the wait starting, then the system shall exit non-zero with a message naming the index, its last status and the server's message. |
@@ -149,7 +149,9 @@ flowchart TD
   D -- yes --> F2[leave index, exit non-zero: dimension mismatch]
   D -- no --> E{desired definition already held?}
   E -- yes --> P2[print unchanged]
-  E -- no --> U[update in place] --> P3[print updated]
+  E -- no --> K{index type?}
+  K -- search --> U[update in place] --> P3[print updated]
+  K -- vectorSearch --> DR["drop, wait until gone, recreate (S03-Q10)"] --> P3
   P1 --> W{--wait?}
   P2 --> W
   P3 --> W
@@ -167,7 +169,9 @@ stateDiagram-v2
   PENDING --> BUILDING
   BUILDING --> READY: queryable
   BUILDING --> FAILED
-  READY --> BUILDING: updated (old definition stays queryable)
+  READY --> BUILDING: search updated in place (old definition stays queryable)
+  READY --> [*]: vectorSearch dropped for a definition change
+  [*] --> PENDING: vectorSearch recreated (not queryable until READY)
   READY --> [*]: wait returns
   FAILED --> [*]: wait exits non-zero
 ```
@@ -466,7 +470,7 @@ DESIGN 7.5 migration.
 |---|---|
 | Fresh database, no collections | `hcs indexes apply` creates the five collections, their secondary indexes and both search indexes; prints `created` twice (S03-AC-3). |
 | Second `hcs indexes apply` with no changes | Both `unchanged`; no rebuild; with `--wait`, returns as soon as both report READY (S03-AC-4). |
-| Committed definition changed (for example a new filter field) | `updated`; the old definition stays queryable while the new one builds; `--wait` waits for READY, not only `queryable` (S03-AC-5, S03-AC-7). |
+| Committed definition changed (for example a new filter field) | `updated`. For `contacts_search`, the old definition stays queryable while the new one builds. For `contact_chunks_vec`, the index is dropped and recreated, so semantic search is briefly unavailable until it is `READY` again (Decisions S03-Q10). `--wait` waits for READY with the new definition, not only `queryable` (S03-AC-5, S03-AC-7). |
 | `HCS_EMBED_DIMS` changed for an existing database | apply refuses, index untouched (S03-AC-6); ingest refuses (S03-AC-12). The remedy is another `HCS_DB` or the DESIGN 7.5 migration. |
 | `HCS_DB` of the other provider with the same dimensions | Dimension guard passes; the embedding-model guard finds stored chunks with the other `embedding_model` and refuses with exit 2, naming both values and `HCS_DB`; nothing written (S03-AC-25). |
 | Same provider, same dimensions, but a different model id (for example `HCS_EMBED_MODEL` changed) | Refused by the embedding-model guard (S03-AC-25); the remedy is another `HCS_DB` or the DESIGN 7.5 migration. |
@@ -532,6 +536,7 @@ IDs are kept so references from this and other specs stay valid.
 | S03-Q7 | Per BLUEPRINT's phase DAG, P03 owns "related integration tests" only, so every S03 criterion is evidenced by `integration` tests. |
 | S03-Q8 | Out of scope: no `--timeout` flag and no `hcs indexes status` or `hcs indexes smoke` subcommand; the wait limits stay fixed (120 s, 30 s) and the smoke queries stay integration tests (Non-goals). |
 | S03-Q9 | Out of scope: no `autocomplete` mapping on `first_name` or `last_name`; the lexical baseline (A.7) keeps fuzzy `text` only (P1; Non-goals). |
+| S03-Q10 | Amended 2026-11-29, after the P00 gate (approved by the user). atlas-local 8.0.38 (mongot 1.80.0) rejects `updateSearchIndex` on a `vectorSearch` index with code 2 `BadValue` (`"mappings" is required`), and adding `type` gives code 40415. A drop and recreate under the same name reaches `READY` in under a second (`tests/integration/test_atlas_capabilities.py`). S03-AC-5 therefore reads "definition change applied idempotently (vector: drop and recreate)". A `contact_chunks_vec` definition change is dropped, polled until it is gone from `list_search_indexes`, recreated, and waited on until queryable. `contacts_search` keeps the in-place update. The brief window in which the vector index cannot be queried is accepted for this project; production Atlas supports in-place update. A `numDimensions` change is still refused (S03-AC-6) and never recreated (ADR-008 "Decision update (2026-11-29)"). |
 
 ## Traceability
 
@@ -541,7 +546,7 @@ IDs are kept so references from this and other specs stay valid.
 | S03-AC-2 | DESIGN 3.3 Vector Search index; BLUEPRINT D14, A.3 `EMBED_DIMS`; ADR-001, ADR-002 | `test_s03_ac2_*` | integration |
 | S03-AC-3 | DESIGN 5 phase 2, 7 step 1; BLUEPRINT P03 acceptance, D12 | `test_s03_ac3_*` | integration |
 | S03-AC-4 | BLUEPRINT P03 "Idempotent index apply"; constitution P4, P5 | `test_s03_ac4_*` | integration |
-| S03-AC-5 | BLUEPRINT P03; skill section 4 (update keeps old definition queryable) | `test_s03_ac5_*` | integration |
+| S03-AC-5 | BLUEPRINT P03; skill section 4 (update keeps old definition queryable); ADR-008 "Decision update (2026-11-29)"; Decisions S03-Q10 | `test_s03_ac5_*` | integration |
 | S03-AC-6 | BLUEPRINT D14; ADR-007; DESIGN 7.5; skill section 4 "never silently re-create" | `test_s03_ac6_*` | integration |
 | S03-AC-7 | BLUEPRINT A.6.2, P03 "wait until queryable"; ADR-008 | `test_s03_ac7_*` | integration |
 | S03-AC-8 | BLUEPRINT A.6.2; skill section 4 (FAILED, 120 s) | `test_s03_ac8_*` | integration |

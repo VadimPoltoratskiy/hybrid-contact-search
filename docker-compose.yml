@@ -1,0 +1,23 @@
+# Local Atlas (mongod + mongot) for integration tests and the e2e run (ADR-008).
+# The image is pinned by tag and digest; upgrading it is deliberate and re-runs the P00
+# capability test (tests/integration/test_atlas_capabilities.py).
+services:
+  atlas:
+    image: mongodb/mongodb-atlas-local:8.0.38@sha256:7320595f400f078dd2535732e4e046b5a32d84fdc66cd483e210e6fc02aeddaa
+    hostname: atlas
+    ports:
+      - "127.0.0.1:27017:27017" # loopback only; no auth in local dev
+    volumes:
+      - atlas-db:/data/db
+      - atlas-config:/data/configdb
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/runner", "healthcheck"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
+      start_period: 60s
+      start_interval: 2s
+
+volumes:
+  atlas-db:
+  atlas-config:
