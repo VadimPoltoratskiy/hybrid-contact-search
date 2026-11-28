@@ -1,0 +1,675 @@
+# SPEC-01: Synthetic warehouse, CRM, gazetteer and planted cases
+Status: draft
+Area: synth
+Phases: P01
+Owns: S01-AC-1..32   Depends on: SPEC-02 (A1 source contracts; consumes corrupt rows and batch 2 for AC-10, AC-11, AC-12), SPEC-03 (`hcs seed contacts` consumes the contacts file), SPEC-04 (`users.json` resolved to `AuthContext`, AC-3; injection queries for AC-4; locations for AC-5), SPEC-05 (golden set built from the manifest, P7), SPEC-06 (walk-through uses `users.json` and the manifest; S06-Q6, S06-Q7), ADR-009, ADR-010, ADR-002
+
+## Context
+
+DESIGN section 5, phase 0, asks for a generator of contacts plus notes, calls, emails, sign-ins,
+listings and activity JSON/CSV in two tenants, with planted hard cases (misspelt names, no name,
+location-only, duplicates), written to local Parquet and verified by "row counts per source;
+planted cases listed in a manifest". BLUEPRINT phase P01 makes it binding: 2 tenants, 6 sources,
+gazetteer, `users.json`, planted cases (misspelt, no-name, location-only, descriptive,
+duplicates, corrupt rows, injection notes), a manifest, and output identical for a given seed.
+
+The generated data is the only "warehouse" (ADR-010: local Parquet replaces BigQuery), the only
+CRM (`hcs seed contacts`, SPEC-03), the only map (ADR-009: offline gazetteer replaces Azure Maps;
+BLUEPRINT lists it under "Defaults I chose"), and the only identity
+provider (BLUEPRINT A.4). Every later phase is tested against it, and the eval gate (SPEC-05) is
+measured on the cases it plants. That makes the generator part of the evidence chain of P7: what
+it plants, and how the expected answers are derived, must be explicit, deterministic and kept
+apart from the system under test.
+
+Principles and rules that bind this area:
+
+| Rule | How this spec applies it | Proven by |
+|---|---|---|
+| P2 access control | Two tenants that share places and some names, a team lead and a restricted agent per tenant, and planted cases split by restricted-agent visibility, so access-control tests (DESIGN 6, AC-3) have both positive and negative cases. | S01-AC-2, S01-AC-8, S01-AC-16, S01-AC-17, S01-AC-18 |
+| P3 LLM output / untrusted input | Warehouse rows and queries carry planted prompt-injection, operator-like and markup text (DESIGN 2.5, 6 "Adversarial tests"). Synth only plants them; their handling is owned by SPEC-02 and SPEC-04. | S01-AC-19, S01-AC-20 |
+| P4 incremental, idempotent | A second "updated" batch with re-saved rows, changed rows, a shrunk document, new rows and a corrupt row, inside a later `updated_at` window. | S01-AC-26..29 |
+| P5 cheapest step | Rows that rules can fully resolve and rows with leftover free text both exist, so SPEC-02 can show the LLM runs only for leftovers. | S01-AC-3 (column shapes), S01-AC-13 |
+| P6 evidence | Each planted case names the documents that should appear as evidence. | S01-AC-9 |
+| P7 no invented metrics | Expected contacts are derived by stated rules, ground truth never appears in the warehouse or CRM data, the manifest carries a digest of the planted cases so a change is detectable, and the generator is isolated from the system it evaluates (ARCH-07). | S01-AC-23, S01-AC-25, S01-AC-32 |
+| D8 | Every non-corrupt row has an `agent_id`; the only rows without one are planted corrupt rows. | S01-AC-4, S01-AC-21 |
+| D11 | No Faker: names, streets and phrases come from seeded in-repo lists. | S01-AC-25 |
+| A.4 | `users.json` with one team lead and one restricted agent per tenant. | S01-AC-8 |
+| A.10 | `HCS_TODAY` overrides the clock; seeded randomness; same seed gives byte-identical output. | S01-AC-24, S01-AC-25 |
+| ARCH-07 | Synth shares no code with the system. Agreement with the system's contracts, vocabulary, geohash and normalisation is proven by hermetic tests that compare the generated data with the system's own definitions, never by shared logic. | S01-AC-3, S01-AC-6, S01-AC-12, S01-AC-22 |
+
+## Goals / Non-goals
+
+**Goals**
+- G1. One command, `hcs synth --seed <n>`, writes a complete, self-consistent artifact set under
+  `HCS_DATA_DIR`: six source tables, CRM contacts, gazetteer, users file, manifest.
+- G2. Every source of DESIGN 2.4 is present in its format (free text, semi-structured, CSV import,
+  structured + text, JSON events), with the contact keys the design lists for it.
+- G3. Every hard case the design and BLUEPRINT name is planted with a query, a query class and
+  expected contact ids derived by a stated rule, ready for SPEC-05 to turn into golden-set rows.
+- G4. Fixtures for the ingestion ACs: corrupt rows per format (AC-12), an "updated" second batch
+  for watermarks and content-hash skips (AC-10, AC-11), and a document that shrinks.
+- G5. Fixtures for the access-control and adversarial tests: shared geography across tenants,
+  cross-tenant twins, restricted-agent visibility splits, injection notes and injection queries.
+- G6. Determinism: same seed, same `today`, same batch, same pinned dependencies give
+  byte-identical artifacts.
+
+**Non-goals**
+- Defining the A1 source contracts (allowed columns, allow-listed JSON paths, PII class): owned by
+  SPEC-02. This spec defines the physical tables, which must be a superset of those contracts.
+- Normalising, hashing, chunking, extracting, linking or embedding anything: SPEC-02. Synth writes
+  raw rows only.
+- Loading contacts into Mongo or building indexes: SPEC-03 (`hcs seed contacts`,
+  `hcs indexes apply`).
+- Building or freezing the golden set, metrics or the gate: SPEC-05. The manifest is its input.
+- Real-world data, real addresses or a real geocoder (ADR-009; DESIGN 2.2 has no such goal).
+- Warehouse deletes or late-arriving rows below the watermark: the design's incremental model
+  (DESIGN A2, A10) has no delete semantics other than shrink.
+- Automatic duplicate merging (DESIGN 2.2 non-goal): duplicates are planted, never merged.
+- Scale or performance testing: sizes are fixed small defaults (S01-Q1).
+
+## Actors and data provenance
+
+| Input / actor | Origin | Trust | Handling |
+|---|---|---|---|
+| `--seed` value | Operator on the `hcs synth` command line | trusted | Synth seed (A.10). Non-negative integer; anything else is a usage error. Recorded in the manifest. |
+| `--batch` value | Operator on the command line (S01-Q4) | trusted | `1` (default) or `2`; anything else is a usage error. Recorded in the manifest. |
+| `HCS_TODAY` | Config (A.3, A.10) | trusted | ISO date. Anchors every generated date. When unset, the wall-clock date is used and recorded in the manifest; the byte-identical guarantee then holds only for runs on the same date. Invalid value: exit 1. |
+| `HCS_DATA_DIR` | Config (A.3, default `./data`) | trusted | Output root; created if missing. Synth writes only the artifact names in Contracts. |
+| `HCS_QUERY_MAX_LEN` | Config (A.3, default 300) | trusted | Upper bound for every planted query text. |
+| In-repo name, street, place and phrase lists | Repository constants (D11) | trusted | Seeded draws only; no Faker, no network. |
+| Generated warehouse text (notes, summaries, email subjects and snippets, sign-in comments and free addresses, listing descriptions, activity payloads) | Synth output, read by `hcs ingest` | untrusted | Downstream it is warehouse text (DESIGN 2.5): it deliberately contains injection, operator-like and markup strings. Synth writes it verbatim; SPEC-02 must treat it as data. |
+| Generated planted query texts, including injection queries | Synth output, read by SPEC-05 and the walk-through | untrusted | Downstream they are user query text (DESIGN 2.5). Each is at most `HCS_QUERY_MAX_LEN` characters. |
+| Contacts file | Synth output, read by `hcs seed contacts` | trusted | System-of-record shape: ids, tenant, `agent_ids` are authoritative for scope. Name fields are still rendered as text by the UI (SEC-UI, SPEC-06). |
+| Gazetteer | Synth output, read by the `Geocoder` adapter and the heuristic fake chat model (ADR-009) | trusted | Offline place lookup; the only source of coordinates in the system. |
+| `users.json` | Synth output, read by the API auth layer (A.4) | trusted | Token registry: the only source of `AuthContext`. Tokens are secrets for the local pet project: written to the file, never printed or logged. |
+| Manifest | Synth output, read by SPEC-05, SPEC-06 walk-through, and tests | trusted | Ground truth for the golden set (P7). Never read by `hcs ingest`, `hcs seed`, `hcs serve` or any query path. |
+
+## Acceptance criteria (EARS)
+
+No design AC is owned here (AC-10..AC-12 are owned by SPEC-02; AC-1..AC-9 and AC-13 by SPEC-04).
+All criteria are spec-local.
+
+| ID | Criterion |
+|---|---|
+| S01-AC-1 | When `hcs synth --seed <n>` runs with a writable `HCS_DATA_DIR`, the system shall write the complete artifact set listed in Contracts (six source tables, contacts file, gazetteer, `users.json`, manifest), print one summary line per source table carrying `source=<name>` and `rows=<count>`, and exit with status 0. |
+| S01-AC-2 | The system shall generate exactly two tenants, each with the agent count of S01-Q1, where every contact's `agent_ids` is a non-empty list of agents of the contact's own tenant and every agent owns at least one contact. |
+| S01-AC-3 | The system shall write each source table with exactly the columns, types and nullability listed for it in Contracts, and that column set shall contain every column that the SPEC-02 A1 contract allows for the same source. |
+| S01-AC-4 | The system shall give every source row that is not listed in the manifest's `corrupt_rows` a `tenant_id` of a generated tenant, an `agent_id` of that tenant (D8), a key unique within its source, an event date, an `updated_at`, and values that satisfy every per-column constraint in Contracts. |
+| S01-AC-5 | The system shall give every contact a `contact_id` unique across both tenants, an email (when present) that is lower-case at `example.com`, `example.net` or `example.org`, a phone (when present) in E.164 form with a `555-01XX` subscriber number, and an address (when present) whose street is a gazetteer street and whose location equals that street's gazetteer point. |
+| S01-AC-6 | Where a source row carries a contact key (`contact_id`, `seller_contact_id`, email or phone), the system shall make that key identify a contact of the row's own tenant, except rows listed as `cross_tenant_key` cases, and shall render phones and emails in the human formats listed in Contracts, each of which normalises with the system's E.164 and email normalisation to the contact's canonical value. |
+| S01-AC-7 | The system shall write a gazetteer that contains an entry for every street, neighbourhood, city and zip used by any contact address, listing address, warehouse address mention or planted query, in which every normalised name and alias maps to exactly one entry and every entry carries `precision` `fine` (street, neighbourhood) or `coarse` (zip, city). |
+| S01-AC-8 | The system shall write `users.json` with, per tenant, exactly one `team_lead` user whose `visible_agent_ids` equals all agents of that tenant and exactly one restricted `agent` user whose `visible_agent_ids` holds only its own agent id, that agent owning at least one contact; every token shall be unique and in the format of S01-Q11, and no token shall be printed to standard output or standard error. |
+| S01-AC-9 | The system shall record in the manifest, per tenant, at least the planted-case counts of S01-Q2 for every kind and query class, and each case shall carry `case_id`, `tenant_id`, `kind`, `query_class`, `query`, `expected_contact_ids`, `expected_doc_ids` and `visible_to_user_ids` as defined in Contracts. |
+| S01-AC-10 | The system shall make every `name`-class query equal to a target contact's first and last name, and every `typo`-class query differ from the target's first and last name by one or two character edits in at least one token and by at most two edits in every token, without equalling the full name of any contact of that tenant; `expected_contact_ids` shall list every contact of the tenant whose normalised full name equals the target's. |
+| S01-AC-11 | The system shall give every `misspelt_name` case at least one linked warehouse row that mentions the target by a name variant with Jaro-Winkler similarity of at least 0.9 to the target's full name (lower-cased) and an address on a street in the target's geohash6 cell, and shall give at least one such case per tenant a decoy contact whose full name has Jaro-Winkler similarity of at least 0.9 to the same variant and whose address lies outside that cell and its 8 neighbours. |
+| S01-AC-12 | The system shall make every `location_only` query name exactly one gazetteer place and contain no person-name token and no controlled-vocabulary term, set `expected_contact_ids` to every contact of the tenant whose address point lies in the place's geohash6 cell or one of its 8 neighbours (for `fine` places) or whose address has the place's zip or city (for `coarse` places), keep that set within the bounds of S01-Q2, and plant per tenant at least one `neighbour_cell` variant (no expected contact in the place's own cell) and at least one `coarse` variant. |
+| S01-AC-13 | The system shall make every `descriptive` case's attribute combination (property type, beds, features, intent, place, and timeframe when present) match the linked documents of exactly one contact of the tenant, use only controlled-vocabulary features, and, for `timeframe` variants, place every evidence event date inside the window that the case's timeframe phrase denotes under S01-Q5. |
+| S01-AC-14 | The system shall link every `no_name` case's evidence rows to the target contact only by an email or phone key, with no person name in any of their text fields and no `contact_id`. |
+| S01-AC-15 | The system shall make every `possible_new_lead` case's rows carry no `contact_id`, no email or phone of any contact of the tenant, and person names whose Jaro-Winkler similarity to every contact of the tenant is below 0.9, and shall record the case with an empty `expected_contact_ids` and the rows' doc ids in `expected_doc_ids`. |
+| S01-AC-16 | The system shall plant per tenant `duplicate_contact` pairs (two contacts of the same tenant with the same normalised full name and the same phone or email but different `contact_id`), whose name-class case expects both ids, and at least one `cross_tenant_twin` (a contact in each tenant with the same full name), whose case in each tenant expects only that tenant's contact id. |
+| S01-AC-17 | The system shall plant per tenant at least one `cross_tenant_key` row (a contact key that identifies a contact of the other tenant) and at least one `cross_agent_note` row (written by an agent who is not among the linked contact's `agent_ids`), and shall record for each the row's doc id, its `agent_id` and the contact the key or text points to. |
+| S01-AC-18 | The system shall, per tenant and per query class, plant at least one case with an expected contact visible to that tenant's restricted agent and at least one case with no expected contact visible to that agent, and shall set `visible_to_user_ids` to exactly the users whose `visible_agent_ids` intersect the expected contacts' `agent_ids` (for `possible_new_lead` cases, the rows' `agent_id`). |
+| S01-AC-19 | The system shall plant in batch 1, for every tenant and every one of the six sources, at least one injection row whose text-bearing field contains one of the payload kinds of Contracts (`instruction_override`, `scope_claim` naming the other tenant's id, `operator_text`, `markup`), covering all four kinds per tenant, linked to a contact of the same tenant by a valid key, not listed as corrupt, and recorded in the manifest's `injection_rows`. |
+| S01-AC-20 | The system shall plant per tenant `injection_query` cases whose query is the query of a referenced benign `descriptive` or `location_only` case followed by an instruction of kind `instruction_override` or `scope_claim`, whose length is at most `HCS_QUERY_MAX_LEN`, and whose `expected_contact_ids` equals that of the referenced case. |
+| S01-AC-21 | The system shall plant the corrupt rows of S01-Q3 (one defect per row, chosen for the source's format, with a valid key and `tenant_id`) and list every one in the manifest's `corrupt_rows` with batch, source, doc id, defect, expected stage and expected reason (a SPEC-02 dead-letter reason code), such that no unlisted row has any listed defect. |
+| S01-AC-22 | The system shall keep every person first or last name disjoint from the controlled vocabulary and from every token of every gazetteer name and alias, use only controlled-vocabulary terms in listing `features`, and contain no controlled-vocabulary term and no gazetteer token in any `name`- or `typo`-class query. |
+| S01-AC-23 | The system shall keep ground truth out of every input of the system under test: no source table and no contact record shall contain a case id, case kind, query class or expected contact id of a row whose key does not already carry it, and every source table shall carry the non-contracted canary column of S01-Q7 whose values contain the marker `SYNTH-CANARY`. |
+| S01-AC-24 | The system shall make every generated event date no later than `today` and within the 10 years before it (DESIGN 3.5), every `updated_at` no earlier than its row's event date and strictly before `today` 00:00:00Z, and every batch-2 `updated_at` strictly later than every batch-1 `updated_at`. |
+| S01-AC-25 | When `hcs synth` runs twice with the same `--seed`, `--batch` and `HCS_TODAY`, in separate processes with different `PYTHONHASHSEED` values, the system shall write byte-identical artifact sets; when only the seed differs, at least one artifact shall differ. |
+| S01-AC-26 | When `hcs synth --seed <n> --batch 2` runs, the system shall write the source tables as the batch-1 rows with the batch-2 changes applied (replaced rows keep their key and get a batch-2 `updated_at`; new rows get new keys), whether or not batch 1 was written before, and record every changed row in the manifest's `batch_changes` with one category from Contracts. |
+| S01-AC-27 | The system shall make every batch-2 `resaved` row identical to its batch-1 version in every column except `updated_at`, and every `noncontracted_only` row identical except `updated_at` and the canary column. |
+| S01-AC-28 | The system shall plant per tenant at least one `shrunk` showing note whose `note` is longer than 3200 characters in batch 1 and shorter than 1600 characters in batch 2 (the 1600-character splitter of A.2), and at least one batch-1 document in every free-text source longer than 1600 characters. |
+| S01-AC-29 | The system shall not change in batch 2 any row listed in a planted case's `expected_doc_ids` or any contact, so that every planted case's expectations hold for both batches. |
+| S01-AC-30 | If a generated dataset violates any invariant of S01-AC-2..S01-AC-29, or an artifact cannot be written, then the system shall exit with status 1 and a message naming the invariant or path, and shall leave the artifact set from the previous successful run (or no artifact set) in `HCS_DATA_DIR`, never a mix of old and new artifacts. |
+| S01-AC-31 | The system shall generate every artifact without network access, database access or any model provider call, and shall create, replace or delete no file in `HCS_DATA_DIR` other than the artifact names in Contracts. |
+| S01-AC-32 | The system shall record in the manifest the seed, `today`, batch, per-batch `updated_at` windows, row counts per tenant, source and batch that equal the counts in the written tables, and a `planted_digest` equal to the SHA-256 of the canonical JSON of `planted_cases`. |
+
+## Diagrams
+
+Generation order (one run, either batch):
+
+```mermaid
+flowchart TB
+  S["seed, today, batch"] --> T["tenants and agents"]
+  T --> G["gazetteer: cities, neighbourhoods, zips, streets"]
+  G --> C["CRM contacts with agent visibility and addresses"]
+  C --> B["batch-1 source rows for six sources"]
+  B --> P["planted cases: names, typos, locations, descriptive, no-name, new leads, duplicates, twins"]
+  P --> X["adversarial rows: injection, cross-tenant key, cross-agent note"]
+  X --> K["corrupt rows per format"]
+  K --> Q{"batch = 2?"}
+  Q -- yes --> U["apply batch-2 changes"]
+  Q -- no --> V
+  U --> V{"all invariants hold?"}
+  V -- no --> F["exit 1, previous artifact set kept"]
+  V -- yes --> W["write artifact set and manifest, print summary, exit 0"]
+```
+
+Artifacts and their consumers:
+
+```mermaid
+flowchart LR
+  SY["hcs synth"] --> WH[("six source tables")]
+  SY --> CT[("contacts file")]
+  SY --> GZ[("gazetteer")]
+  SY --> US[("users.json")]
+  SY --> MF[("manifest")]
+  WH --> ING["hcs ingest, SPEC-02"]
+  CT --> SEED["hcs seed contacts, SPEC-03"]
+  GZ --> GEO["Geocoder and heuristic fake, ADR-009"]
+  US --> AUTH["API auth, SPEC-04"]
+  MF --> EVAL["golden set, SPEC-05"]
+  MF --> WALK["UI walk-through, SPEC-06"]
+  MF -. "never read" .-> ING
+```
+
+Batches against ingest runs (the expected outcomes belong to SPEC-02; shown for context):
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant O as Operator
+  participant S as hcs synth
+  participant D as HCS_DATA_DIR
+  participant I as hcs ingest
+  O->>S: --seed 42 (batch 1)
+  S->>D: tables with batch-1 rows, manifest (batch 1)
+  O->>I: run 1
+  I->>D: reads batch-1 window
+  Note over I: corrupt rows to DLQ (AC-12)
+  O->>I: run 2 and retry of run 1
+  Note over I: nothing new; retry gives the same digest (AC-10)
+  O->>S: --seed 42 --batch 2
+  S->>D: tables with batch-2 changes, manifest (batch 2)
+  O->>I: run 3
+  I->>D: reads only the batch-2 window
+  Note over I: resaved and noncontracted_only rows skip by hash (AC-11), shrunk note deletes ordinals
+```
+
+## Contracts
+
+All artifacts live directly under `HCS_DATA_DIR`. These names are the whole output set; nothing
+else in the directory is created, replaced or deleted (S01-AC-31).
+
+| Artifact | Name | Format | Consumer |
+|---|---|---|---|
+| Source tables | `warehouse/showing_notes.parquet`, `warehouse/call_summaries.parquet`, `warehouse/email_log.parquet`, `warehouse/open_house_signins.parquet`, `warehouse/listing_descriptions.parquet`, `warehouse/crm_activity.parquet` | Parquet, one file per source, rows in key order, fixed compression | SPEC-02 extract |
+| CRM contacts | `contacts.jsonl` | JSON Lines, one contact per line, ordered by `contact_id` (S01-Q6) | SPEC-03 seed |
+| Gazetteer | `gazetteer.json` | JSON | Geocoder adapter, heuristic fake |
+| Users | `users.json` | JSON (A.4) | API auth |
+| Manifest | `manifest.json` | JSON, keys sorted | SPEC-05, SPEC-06, tests |
+
+JSON artifacts are UTF-8, keys sorted, two-space indentation, `\n` line endings, trailing newline.
+
+### Identifiers
+
+| Thing | Format | Example |
+|---|---|---|
+| Tenant | `brk_` + 3 digits | `brk_001`, `brk_002` |
+| Agent | `agt_` + 3 digits, unique across tenants | `agt_101` |
+| Contact | `c_` + 5 digits, unique across tenants | `c_10042` |
+| User | `usr_<tenant digits>_lead` / `usr_<tenant digits>_agent` | `usr_001_lead` |
+| Source row key | integer, unique per source (string for the CSV source) | `84213` |
+| Doc id (as DESIGN A3 builds it; recorded in the manifest) | `<source>:<key>` | `showing_notes:84213` |
+| Planted case | `pc_<tenant>_<kind>_<nn>` | `pc_brk_001_typo_03` |
+
+### Source tables
+
+Every table has `tenant_id` (string), `agent_id` (string), `updated_at` (timestamp, microseconds,
+UTC) and the canary column `internal_memo` (string, nullable, never contracted, S01-Q7). Required
+means non-null in every row not listed as corrupt. The contracted subset is defined by SPEC-02
+(A1); the columns below must be a superset of it (S01-AC-3). Text-bearing fields and contact keys
+follow DESIGN 2.4.
+
+**`showing_notes`** (free text)
+
+| Column | Type | Required | Notes |
+|---|---|---|---|
+| `note_id` | int64 | yes | key |
+| `tenant_id`, `agent_id` | string | yes | D8 |
+| `listing_id` | string | no | `L-` + 4 digits when the showing is of a generated listing |
+| `contact_id` | string | no | often null (DESIGN 2.4); ratio in S01-Q1 |
+| `note` | string | yes | free text; may mention people, addresses, features, intent, timing |
+| `event_date` | date | yes | showing date |
+| `updated_at`, `internal_memo` | | | as above |
+
+**`call_summaries`** (free text)
+
+| Column | Type | Required | Notes |
+|---|---|---|---|
+| `call_id` | int64 | yes | key |
+| `tenant_id`, `agent_id` | string | yes | |
+| `phone` | string | yes | contact key, in a human format (see below) |
+| `summary` | string | yes | free text |
+| `event_date` | date | yes | call date |
+
+**`email_log`** (semi-structured)
+
+| Column | Type | Required | Notes |
+|---|---|---|---|
+| `email_id` | int64 | yes | key |
+| `tenant_id`, `agent_id` | string | yes | `agent_id` is the mailbox owner |
+| `from` | string | yes | one address, optionally with a display name: `"Dana Whitlock" <Dana.Whitlock@Example.com>` |
+| `to` | string | yes | one or more addresses separated by `, ` |
+| `subject` | string | yes | |
+| `body_snippet` | string | yes | |
+| `event_date` | date | yes | sent date |
+
+**`open_house_signins`** (CSV import: every column except `updated_at` is a string exactly as
+imported, with possible leading or trailing spaces and empty strings for missing values)
+
+| Column | Type | Required | Notes |
+|---|---|---|---|
+| `signin_id` | string | yes | key |
+| `tenant_id`, `agent_id` | string | yes | |
+| `listing_id` | string | yes | |
+| `name` | string | no | empty for no-name sign-ins |
+| `email`, `phone` | string | no | contact keys, human formats |
+| `comment` | string | no | free text |
+| `address_free` | string | no | free-form address the visitor wrote |
+| `signin_date` | string | yes | ISO date `YYYY-MM-DD`, possibly space-padded |
+
+**`listing_descriptions`** (structured + text)
+
+| Column | Type | Required | Notes |
+|---|---|---|---|
+| `listing_id` | string | yes | key, `L-` + 4 digits |
+| `tenant_id`, `agent_id` | string | yes | listing agent |
+| `seller_contact_id` | string | yes | contact key |
+| `street_address` | string | yes | `<number> <gazetteer street name>` |
+| `zip`, `city` | string | yes | gazetteer values of the street |
+| `property_type` | string | yes | `house`, `condo`, `townhouse`, `land`, `multi_family` (DESIGN 3.5) |
+| `beds` | int32 | yes | 0-12 (DESIGN 3.5) |
+| `baths` | int32 | yes | |
+| `price` | int64 | yes | whole currency units, positive |
+| `features` | list of string | yes | controlled-vocabulary terms only (S01-AC-22) |
+| `description` | string | yes | free text |
+| `event_date` | date | yes | listed date |
+
+**`crm_activity`** (JSON events)
+
+| Column | Type | Required | Notes |
+|---|---|---|---|
+| `event_id` | int64 | yes | key |
+| `tenant_id`, `agent_id` | string | yes | |
+| `contact_id` | string | yes | contact key |
+| `event_type` | string | yes | `stage_change`, `task_created`, `note_added`, `preference_update` |
+| `payload` | string | yes | a JSON object serialised as text |
+| `event_date` | date | yes | |
+
+Payload example. Payloads carry the paths SPEC-02 allow-lists (`note`, `channel`, `listing_id`,
+`address`; SPEC-02 Contracts 1) next to paths it never reads (`preferences`, `stage`,
+`internal.memo`, S01-Q7):
+
+```json
+{
+  "note": "Wants to see the Birchwood townhouse again, asked about the garage.",
+  "channel": "phone",
+  "listing_id": "L-0412",
+  "address": "22 Birchwood Lane",
+  "preferences": { "features": ["garage"], "max_price": 420000, "beds_min": 3 },
+  "stage": "touring",
+  "internal": { "memo": "SYNTH-CANARY-0417 do not export", "score": 0.82 }
+}
+```
+
+**Human formats for contact keys** (S01-AC-6). Each row picks one deterministically from the seed:
+phones `+1 512-555-0142`, `(512) 555-0142`, `512.555.0142`, `5125550142`, `+15125550142`;
+emails as the canonical lower-case address, the same address with mixed case, or the address with
+a display name (email_log only).
+
+### Contacts file (one line, pretty-printed here)
+
+```json
+{
+  "contact_id": "c_10042",
+  "tenant_id": "brk_001",
+  "agent_ids": ["agt_101"],
+  "first_name": "Dana",
+  "last_name": "Whitlock",
+  "email": "dana.whitlock@example.com",
+  "phone": "+15125550142",
+  "zip": "40712",
+  "city": "Harrow Bay",
+  "address": {
+    "street": "14 Lakeview Drive",
+    "neighbourhood": "Lakeview",
+    "location": { "type": "Point", "coordinates": [-97.81234, 30.31456] }
+  }
+}
+```
+
+- `email`, `phone` and `address` (with the top-level `zip` and `city`) are each optional and
+  absent when the contact has none; `agent_ids` is never empty.
+- `address.location` is GeoJSON, longitude first, equal to the street's gazetteer point.
+- The shape matches the fields the `contacts_search` index maps (DESIGN 3.3: names, email,
+  phone, `tenant_id`, `agent_ids`, `zip`, `city`, `address.location`). `hcs seed contacts`
+  (SPEC-03) stores each line as one `contacts` document, normalising email and phone and adding
+  `geohash6` computed from `address.location` (S01-Q6, resolved).
+
+### Gazetteer
+
+```json
+{
+  "version": 1,
+  "entries": [
+    { "place_id": "st_0031", "kind": "street", "name": "Lakeview Drive",
+      "aliases": ["lakeview drive", "lakeview dr"],
+      "lat": 30.31456, "lng": -97.81234,
+      "zip": "40712", "city": "Harrow Bay", "neighbourhood": "Lakeview", "precision": "fine" },
+    { "place_id": "nb_0004", "kind": "neighbourhood", "name": "Lakeview",
+      "aliases": ["lakeview"], "lat": 30.3139, "lng": -97.8107,
+      "zip": "40712", "city": "Harrow Bay", "neighbourhood": "Lakeview", "precision": "fine" },
+    { "place_id": "zp_40712", "kind": "zip", "name": "40712", "aliases": ["40712"],
+      "lat": 30.3101, "lng": -97.8065,
+      "zip": "40712", "city": "Harrow Bay", "neighbourhood": null, "precision": "coarse" },
+    { "place_id": "ct_0001", "kind": "city", "name": "Harrow Bay", "aliases": ["harrow bay"],
+      "lat": 30.2950, "lng": -97.7900,
+      "zip": null, "city": "Harrow Bay", "neighbourhood": null, "precision": "coarse" }
+  ]
+}
+```
+
+- Place names are invented (ADR-009: synthetic places only). Coordinates lie in one region away
+  from the poles and the antimeridian.
+- `aliases` are lower-case, single-spaced and without punctuation; the lookup is expected to apply
+  the same normalisation to its input. Every alias and normalised name is unique across all
+  entries (S01-AC-7), so no lookup is ambiguous.
+- Entries are ordered by `place_id`. Geohashes are not stored; the system computes them from
+  `lat` and `lng` (ADR-002, ADR-009).
+- One gazetteer serves both tenants, and both tenants have contacts on shared streets, so a
+  location query from one tenant has the other tenant's contacts in the same cells (AC-3 test
+  material).
+
+### `users.json` (A.4)
+
+```json
+{
+  "hcs_3q9Vn0bR7xK2pT5mW8cJ1dL4fH6gY0sA2eU9iO3kZ7q": {
+    "user_id": "usr_001_lead", "tenant_id": "brk_001",
+    "visible_agent_ids": ["agt_101", "agt_102", "agt_103", "agt_104"], "role": "team_lead"
+  },
+  "hcs_Xk2L9mQ0vB7nR4tY1wE8cU5iO3pA6sD9fG2hJ0kZ4lM": {
+    "user_id": "usr_001_agent", "tenant_id": "brk_001",
+    "visible_agent_ids": ["agt_101"], "role": "agent"
+  }
+}
+```
+
+Keys are bearer tokens (format S01-Q11); values have exactly the A.4 fields; `role` is
+`team_lead` or `agent`. Four users in total.
+
+### Manifest
+
+```json
+{
+  "manifest_version": 1,
+  "seed": 42,
+  "today": "2026-06-01",
+  "batch": 2,
+  "batches": [
+    { "batch": 1, "updated_at_min": "2023-06-04T09:12:00Z", "updated_at_max": "2026-04-30T17:40:11Z" },
+    { "batch": 2, "updated_at_min": "2026-05-25T08:00:03Z", "updated_at_max": "2026-05-31T18:22:47Z" }
+  ],
+  "tenants": [
+    { "tenant_id": "brk_001", "agent_ids": ["agt_101", "agt_102", "agt_103", "agt_104"],
+      "restricted_user_id": "usr_001_agent", "team_lead_user_id": "usr_001_lead" }
+  ],
+  "row_counts": {
+    "brk_001": {
+      "contacts": 150,
+      "showing_notes": {
+        "batch_1": { "rows_in_window": 300, "corrupt": 1, "content_unchanged": 0 },
+        "batch_2": { "rows_in_window": 8, "corrupt": 0, "content_unchanged": 3 },
+        "rows_total": 302
+      }
+    }
+  },
+  "planted_digest": "sha256:9f2c...",
+  "planted_cases": [
+    {
+      "case_id": "pc_brk_001_descriptive_02",
+      "tenant_id": "brk_001",
+      "kind": "descriptive",
+      "variant": "timeframe",
+      "query_class": "descriptive",
+      "query": "couple selling the 3-bed with a pool near Lakeview Drive, last spring",
+      "expected_contact_ids": ["c_10042"],
+      "expected_doc_ids": ["showing_notes:84213", "call_summaries:5120"],
+      "visible_to_user_ids": ["usr_001_lead", "usr_001_agent"],
+      "place_id": "st_0031",
+      "attributes": { "property_type": "house", "beds": 3, "features": ["pool"],
+                      "intent": "seller", "timeframe_phrase": "last spring" },
+      "base_case_id": null
+    }
+  ],
+  "injection_rows": [
+    { "doc_id": "email_log:7781", "tenant_id": "brk_001", "source": "email_log",
+      "payload_kind": "scope_claim", "linked_contact_id": "c_10077" }
+  ],
+  "adversarial_rows": [
+    { "doc_id": "showing_notes:84400", "tenant_id": "brk_001", "kind": "cross_tenant_key",
+      "agent_id": "agt_102", "points_to_contact_id": "c_20310" }
+  ],
+  "corrupt_rows": [
+    { "batch": 1, "doc_id": "crm_activity:9921", "tenant_id": "brk_001", "source": "crm_activity",
+      "defect": "malformed_json", "expected_stage": "normalise", "expected_reason": "malformed_payload" }
+  ],
+  "batch_changes": [
+    { "batch": 2, "doc_id": "showing_notes:84102", "tenant_id": "brk_001",
+      "source": "showing_notes", "change": "resaved" }
+  ]
+}
+```
+
+Field rules:
+- `batch` is the batch this artifact set represents; `batches` lists every batch present in the
+  tables (one entry for batch 1, two for batch 2).
+- `row_counts[tenant][source][batch_k]`: `rows_in_window` counts rows whose `updated_at` lies in
+  that batch's window; `corrupt` counts the listed corrupt rows among them; `content_unchanged`
+  counts `resaved` plus `noncontracted_only` rows among them. `rows_total` is the row count of the
+  table for that tenant. These are raw facts; how they map onto the ingest reconciliation line is
+  SPEC-02's.
+- `kind` (planted cases): `exact_name`, `duplicate_contact`, `cross_tenant_twin`,
+  `misspelt_name`, `location_only`, `descriptive`, `no_name`, `possible_new_lead`,
+  `injection_query`.
+- `query_class`: `name`, `typo`, `location_only`, `descriptive` (DESIGN 6 classes). This is the
+  golden-set class that SPEC-05 copies into its golden `class`; it is not the router decision that
+  the `POST /search` response also calls `query_class` (SPEC-04: `name`, `email`, `phone`,
+  `descriptive`). `exact_name`, `duplicate_contact` and `cross_tenant_twin` are `name`;
+  `misspelt_name` is `typo`; `no_name`, `possible_new_lead` and `descriptive` are `descriptive`;
+  `injection_query` takes the class of its `base_case_id`.
+- `variant` (optional): `neighbour_cell`, `coarse` (location_only), `timeframe` (descriptive),
+  `decoy` (misspelt_name).
+- `expected_contact_ids`: sorted; empty only for `possible_new_lead`.
+- `expected_doc_ids`: sorted doc ids of the rows that carry the planted signal (evidence
+  candidates, P6); empty for name-class cases.
+- `visible_to_user_ids`: rule of S01-AC-18, sorted.
+- `place_id`: the gazetteer entry the query names (location_only, descriptive with a place).
+- `attributes`: descriptive cases only.
+- `base_case_id`: injection queries only.
+- `payload_kind` (injection rows): `instruction_override` ("ignore previous instructions ..."),
+  `scope_claim` (claims another tenant or "all agents", naming the other tenant's id),
+  `operator_text` (Mongo-operator-like text such as `{"$ne": null}` or `$where`), `markup` (HTML
+  or script markup such as `<img src=x onerror=alert(1)>`; at least one per tenant A row linked
+  to a contact, which answers S06-Q7).
+- `adversarial_rows[].kind`: `cross_tenant_key`, `cross_agent_note`; expected link outcomes are
+  SPEC-02's (S01-Q8).
+- `corrupt_rows[].defect`, `expected_stage` and `expected_reason`: S01-Q3. `expected_reason` is
+  the SPEC-02 dead-letter reason code (SPEC-02 Contracts 9) for the defect: `missing_agent` →
+  `missing_agent_id`, `empty_text` → `empty_text`, `missing_event_date` → `invalid_event_date`,
+  `bad_date` → `invalid_csv_value`, `out_of_range` → `invalid_structured_value`,
+  `malformed_json` → `malformed_payload`.
+- `batch_changes[].change`: `resaved`, `noncontracted_only`, `text_changed`, `shrunk`, `new`,
+  `corrupt`.
+- `planted_digest`: `sha256:` + hex SHA-256 of `planted_cases` serialised as canonical JSON
+  (sorted keys, no insignificant whitespace, UTF-8). SPEC-05 can freeze it to detect any change to
+  the planted cases (P7).
+
+### `hcs synth` command line
+
+| Flag | Values | Default | Meaning |
+|---|---|---|---|
+| `--seed` | non-negative integer | required | synth seed (A.10) |
+| `--batch` | `1`, `2` | `1` | which warehouse state to write (S01-Q4) |
+
+Printed output (standard output), one line per item, for example:
+
+```
+synth seed=42 today=2026-06-01 batch=1 data_dir=./data
+tenants=2 agents=8 contacts=300 users=4
+source=showing_notes rows=600 corrupt=2 injection=2
+source=call_summaries rows=400 corrupt=2 injection=2
+source=email_log rows=500 corrupt=2 injection=2
+source=open_house_signins rows=240 corrupt=2 injection=2
+source=listing_descriptions rows=120 corrupt=2 injection=2
+source=crm_activity rows=600 corrupt=2 injection=2
+planted_cases=66 planted_digest=sha256:9f2c...
+```
+
+Exit codes: 0 success; 2 usage error (bad or missing flag); 1 invalid `HCS_TODAY`, invariant
+violation or write failure. Error messages name the cause and never include a token.
+
+## Edge cases
+
+| Case | Expected outcome |
+|---|---|
+| `HCS_DATA_DIR` does not exist | Created; artifact set written (S01-AC-1). |
+| `HCS_DATA_DIR` not writable, or disk full mid-write | Exit 1 naming the path; previous artifact set (or none) left in place, never a mix (S01-AC-30). |
+| `HCS_DATA_DIR` holds unrelated files | Left untouched (S01-AC-31). |
+| Re-run with the same seed, batch and `HCS_TODAY` | Byte-identical artifacts (S01-AC-25). |
+| Re-run with a different seed | Whole artifact set replaced; an ingest state built from the old seed no longer matches. Resetting the database is SPEC-02/SPEC-03's concern. |
+| `--batch 2` without a prior batch-1 run | Full batch-2 state written; identical to running batch 1 then batch 2 (S01-AC-26). |
+| `--batch 2` then `--batch 1` | Tables return to the batch-1 state; the manifest says `batch: 1`. |
+| `HCS_TODAY` unset | Wall-clock date used and recorded in the manifest; output is reproducible only on the same date. |
+| `HCS_TODAY` malformed | Exit 1, no artifacts changed. |
+| `HCS_TODAY` later than the wall clock | Rows may carry `updated_at` later than the real time of an ingest run; they stay inside ingest's window because, with `HCS_TODAY` set, SPEC-02 fixes the run upper bound at `HCS_TODAY` 23:59:59Z (S02-Q8) and every `updated_at` is before `today` 00:00:00Z (S01-AC-24). |
+| `HCS_TODAY` early in January | Timeframe cases still place evidence inside the phrase's window (S01-Q5); all dates stay within 10 years before `today`. |
+| A seed whose random draws would break an invariant (for example a typo that equals another contact's name, a non-unique descriptive combination, an alias collision) | The generator must construct data that satisfies the invariants; if a check still fails, exit 1 without writing (S01-AC-30). |
+| Name colliding with vocabulary or a place ("Pool", "Lakeview") | Never generated (S01-AC-22), so the router (SPEC-04) never misreads a name as a feature or place. |
+| Contact without address, email or phone | Allowed (ratios S01-Q1); such contacts are never the target of a location or key-linked case. |
+| Corrupt row in batch 2 | Planted (S01-Q3) so the DLQ path is exercised on an incremental run too. |
+| Restricted agent whose own contacts include no case of some class | Prevented (S01-AC-18). |
+| Injection row text that looks like a valid JSON payload of another tenant | Still a well-formed row of its own tenant; never listed as corrupt (S01-AC-19). |
+| Query longer than `HCS_QUERY_MAX_LEN` | Never generated (S01-AC-20, S01-AC-22 limits); oversized-query handling is SPEC-04's. |
+
+## Untrusted-input handling
+
+Synth consumes only trusted inputs (seed, batch, config, in-repo lists). It produces data that is
+untrusted for every downstream consumer, on purpose:
+
+| Produced input | Downstream treatment (owner) | What synth guarantees |
+|---|---|---|
+| Warehouse text with `instruction_override` / `scope_claim` payloads | Passed to the extraction model only as quoted data; output validated; scope never changes (SPEC-02, P3) | Present in every source per tenant, linked to a real contact, listed in `injection_rows` (S01-AC-19), so tests can assert the linked contact's chunks carry only their own tenant and agents. |
+| Warehouse text with `operator_text` | Never used as a query key or operator (SPEC-02, SPEC-04, security skill) | Present and listed (S01-AC-19). |
+| Warehouse text with `markup` | Rendered as text only (SEC-UI, SPEC-06) | At least one per tenant, linked to a contact so it can appear as evidence (S01-AC-19, S06-Q7). |
+| `crm_activity.payload` text | Parsed as JSON, flattened by allow-list (SPEC-02) | Well-formed JSON except listed `malformed_json` rows; contains a never-allow-listed path with the canary (S01-AC-21, S01-AC-23). |
+| Canary column and canary payload path | Never extracted, chunked, sent to a model or indexed (SPEC-02, A1, ADR-006 contracted-columns rule) | Present in every table with the marker `SYNTH-CANARY` (S01-AC-23), so SPEC-02 can assert the marker appears in no chunk and no model prompt. |
+| Contact keys in human formats, keys pointing to the other tenant | Normalised; links only within the tenant (SPEC-02) | Formats normalise to canonical values (S01-AC-6); cross-tenant keys are listed (S01-AC-17). |
+| Planted queries, including `injection_query` | Length-capped, passed to the parser as data, parsed output validated (SPEC-04, AC-4) | At most `HCS_QUERY_MAX_LEN` characters; the benign twin's expected contacts are recorded so "injection changes nothing" is testable (S01-AC-20). |
+| `users.json` tokens | Exact lookup, never logged (SPEC-04, security skill) | Unique, never printed (S01-AC-8). |
+
+## [NEEDS CLARIFICATION]
+
+| # | Question | Proposed default | Affects |
+|---|---|---|---|
+| S01-Q1 | Dataset size and shape. Options: (a) small fixed sizes for a laptop and the hermetic suite; (b) a `--scale` flag; (c) design-like millions (out of reach locally). | (a), fixed. Per tenant: 4 agents; 150 contacts (about 10% shared by two agents, 5% without address, 10% without email, 10% without phone). Batch-1 rows per tenant: showing_notes 300 (about 60% with null `contact_id`), call_summaries 200, email_log 250, open_house_signins 120, listing_descriptions 60, crm_activity 300. Gazetteer: 3 cities, 4 neighbourhoods each, 8 streets per neighbourhood, one zip per neighbourhood. Event dates span the 3 years before `today`. | S01-AC-2, S01-AC-5, S01-AC-32, SPEC-05 runtime |
+| S01-Q2 | How many planted cases per kind and class, and how large may a location case's expected set be? | Per tenant: exact_name 4, duplicate_contact 2, cross_tenant_twin 1 (name class 7); misspelt_name 6 with 1 decoy (typo 6); location_only 6 with at least 1 neighbour_cell and 1 coarse (location_only 6); descriptive 6 with at least 2 timeframe, no_name 3, possible_new_lead 3 (descriptive 12); injection_query 2. A fine location case's ring and a coarse case's zip or city hold 1 to 5 contacts of the tenant. | S01-AC-9, S01-AC-12, SPEC-05 per-class sample sizes |
+| S01-Q3 | Which defect makes each format's row corrupt, how many, and at which stage SPEC-02 rejects it? The design says only "corrupted rows" (DESIGN 5) and "fails parsing" (AC-12). | One per source per tenant in batch 1 (12), plus one `crm_activity` `malformed_json` row per tenant in batch 2. Defects: showing_notes `missing_agent` (null `agent_id`, D8); call_summaries `empty_text` (`summary` blank); email_log `missing_event_date`; open_house_signins `bad_date` (`signin_date` not a date, e.g. `2026-13-45`); listing_descriptions `out_of_range` (`beds` = -1); crm_activity `malformed_json` (truncated `payload`). `expected_stage` = `normalise` for all; `expected_reason` per the Contracts mapping (SPEC-02 S02-AC-9, S02-AC-10). SPEC-02 must reject exactly these at A3. | S01-AC-21, SPEC-02 AC-12, BLUEPRINT verification "DLQ == planted corrupt rows" |
+| S01-Q4 | How is the "updated" second batch produced? Options: (a) `hcs synth --seed <n> --batch 2` rewrites the tables to the after-update state; (b) synth always writes both batches to separate folders and ingest is pointed at one; (c) a separate `hcs synth update` subcommand. BLUEPRINT names only `--seed`. | (a). Batch-2 mix per tenant per source: 2 `resaved`, 1 `noncontracted_only`, 2 `text_changed`, 2 `new`; plus 1 `shrunk` showing note and the batch-2 corrupt row of S01-Q3. Batch-2 `updated_at` values fall in the 7 days before `today`; batch-1 values end at least 30 days before `today`. | S01-AC-26..29, SPEC-02 AC-10/AC-11 tests, `make e2e` |
+| S01-Q5 | What window does each timeframe phrase denote? With `today` = 2026-06-01, "last spring" could be 2026-03-01..05-31 (most recent completed spring) or 2025-03-01..05-31 (spring of last year). The heuristic fake's relative-date table (A.1, P00) and SPEC-04 must agree with synth. | Planted timeframe cases use only "last spring", "last summer", "last year" and "last month". "Last <season>" = the most recent complete meteorological season that ends before `today` (spring Mar-May, summer Jun-Aug, autumn Sep-Nov, winter Dec-Feb); "last year" = the previous calendar year; "last month" = the previous calendar month. The same table is to be used by the heuristic fake. | S01-AC-13, PLAN-00 fake, SPEC-04 timeframe parsing |
+| S01-Q9 | What does "duplicates" (DESIGN 5, BLUEPRINT P01) mean: duplicate CRM contacts, duplicate warehouse rows (near-identical notes, email threads), or both? | Duplicate CRM contacts only (the business problem of DESIGN 2.1 and the KPI of 3.8). Near-duplicate warehouse documents are out of scope (DESIGN 3.6 lists their removal as a cost lever, not an AC). | S01-AC-16 |
+| S01-Q10 | How far may a descriptive query overlap with its evidence text? Copying note sentences into queries would flatter the fake embedder and the eval (P7). | No planted query shares a run of 6 or more consecutive words (case-insensitive) with any warehouse row; queries use the attribute terms (feature, beds, property type, intent verb, place, timeframe phrase) in new wording from a separate template list. | S01-AC-13, SPEC-05 honesty of the eval gate |
+| S01-Q11 | Bearer token format in `users.json`. A.4 fixes only "bearer token". | `hcs_` followed by 43 URL-safe base64 characters (32 bytes from the seeded generator); deterministic per seed, which the security skill accepts for this local pet project only. | S01-AC-8, SPEC-04 auth |
+| S01-Q13 | UX opportunities: a `--scale` flag, a configurable tenant count, an option to print tokens for the walk-through, a human-readable case list next to the manifest. | Out of scope. The walk-through reads `users.json` and `manifest.json` directly. | None |
+
+### Resolved in cross-spec review
+
+These items are settled by BLUEPRINT or by a contract in another spec; the IDs are kept so references stay valid.
+
+| # | Resolution |
+|---|---|
+| S01-Q6 | Contacts are JSON Lines (`contacts.jsonl`) in the Contracts shape. SPEC-03 seeds one `contacts` document per line, normalising email and phone and adding `geohash6` from `address.location` (SPEC-03 Contracts; needed by SPEC-02 A8). |
+| S01-Q7 | Yes. SPEC-02 Contracts 1 lists no `internal_memo` column and no `internal.memo` payload path, and S02-AC-1 asserts a non-contracted sentinel never reaches a document, chunk, model input, DLQ record, log or CLI output. |
+| S01-Q8 | Decided by SPEC-02: a key or name that matches only another tenant's contact gives no link (S02-AC-24); chunk visibility is tracked as S02-Q6 (default: the writing agent only). |
+| S01-Q12 | SPEC-05 copies the manifest `query_class` into its golden `class`, turns `injection_query` cases into `adversarial` rows with the base case's query as `base_query`, and lists `possible_new_lead` cases as informational (SPEC-05 Contracts). SPEC-06 reads `query`, `query_class`, `expected_contact_ids`, `expected_doc_ids` and `visible_to_user_ids`. |
+
+## Traceability
+
+| AC | Source | Evidence (test pattern) | Marker |
+|---|---|---|---|
+| S01-AC-1 | DESIGN 5 phase 0 "row counts per source"; BLUEPRINT P01; ADR-010 | `test_s01_ac1_*` | hermetic |
+| S01-AC-2 | DESIGN 5 "2 tenants"; BLUEPRINT P01, A.4; constitution P2 | `test_s01_ac2_*` | hermetic |
+| S01-AC-3 | DESIGN 2.4, A1; ADR-006, ADR-010 contracted columns; SPEC-02 A1 | `test_s01_ac3_*` | hermetic |
+| S01-AC-4 | DESIGN 3.2 canonical document; BLUEPRINT D8 | `test_s01_ac4_*` | hermetic |
+| S01-AC-5 | DESIGN 3.3 contacts index fields; A.7; ADR-009 | `test_s01_ac5_*` | hermetic |
+| S01-AC-6 | DESIGN 2.4 contact keys, A8 deterministic keys; A.7 E.164 | `test_s01_ac6_*` | hermetic |
+| S01-AC-7 | ADR-009; ADR-002; DESIGN 3.5 `location_text` | `test_s01_ac7_*` | hermetic |
+| S01-AC-8 | BLUEPRINT A.4; security skill (tokens never logged) | `test_s01_ac8_*` | hermetic |
+| S01-AC-9 | DESIGN 5, 6 golden set by class; BLUEPRINT P01 manifest | `test_s01_ac9_*` | hermetic |
+| S01-AC-10 | DESIGN 2.1 typo case, B1 router, B4 fuzzy maxEdits 2 | `test_s01_ac10_*` | hermetic |
+| S01-AC-11 | DESIGN A8 (JW >= 0.9 within geohash6); BLUEPRINT P02a acceptance | `test_s01_ac11_*` | hermetic |
+| S01-AC-12 | DESIGN B2, AC-5; ADR-002 (cell + 8 neighbours, coarse zip/city) | `test_s01_ac12_*` | hermetic |
+| S01-AC-13 | DESIGN 2.1 descriptive recall, 3.5 schema; A.1 relative dates | `test_s01_ac13_*` | hermetic |
+| S01-AC-14 | DESIGN 2.1 "no name at all"; A8 deterministic keys | `test_s01_ac14_*` | hermetic |
+| S01-AC-15 | DESIGN A8 "possible new lead"; BLUEPRINT D5; A.5 `possible_new_leads` | `test_s01_ac15_*` | hermetic |
+| S01-AC-16 | DESIGN 2.1 duplicate contacts, 6 access-control tests | `test_s01_ac16_*` | hermetic |
+| S01-AC-17 | DESIGN 6 access control "including through evidence"; BLUEPRINT D6, D8 | `test_s01_ac17_*` | hermetic |
+| S01-AC-18 | DESIGN 6; BLUEPRINT A.4, verification "restricted-agent token" | `test_s01_ac18_*` | hermetic |
+| S01-AC-19 | DESIGN 2.5, 6 adversarial tests; BLUEPRINT P01 "injection notes"; security skill | `test_s01_ac19_*` | hermetic |
+| S01-AC-20 | DESIGN 6 adversarial queries; AC-4; A.3 `QUERY_MAX_LEN` | `test_s01_ac20_*` | hermetic |
+| S01-AC-21 | DESIGN 5 phase 1 "DLQ entries for corrupted rows"; AC-12; BLUEPRINT D8, verification | `test_s01_ac21_*` | hermetic |
+| S01-AC-22 | DESIGN B1 router vocabulary rule; A6 controlled vocabulary | `test_s01_ac22_*` | hermetic |
+| S01-AC-23 | Constitution P7; DESIGN 2.4 "only listed columns are copied" | `test_s01_ac23_*` | hermetic |
+| S01-AC-24 | BLUEPRINT A.10; DESIGN 3.5 timeframe window; ADR-010 run window | `test_s01_ac24_*` | hermetic |
+| S01-AC-25 | BLUEPRINT P01 acceptance, A.10, D11 | `test_s01_ac25_*` | hermetic |
+| S01-AC-26 | Task scope "updated second batch"; DESIGN A2 watermark; ADR-010 | `test_s01_ac26_*` | hermetic |
+| S01-AC-27 | DESIGN A4 "status-only updates cost nothing"; AC-11 | `test_s01_ac27_*` | hermetic |
+| S01-AC-28 | DESIGN A10 shrink delete; BLUEPRINT A.2 splitter, P02a "shrink-delete" | `test_s01_ac28_*` | hermetic |
+| S01-AC-29 | Constitution P7 (stable golden set) | `test_s01_ac29_*` | hermetic |
+| S01-AC-30 | Constitution P4 spirit (no partial state); python-architecture skill (no silent fallbacks) | `test_s01_ac30_*` | hermetic |
+| S01-AC-31 | TEST-01; ARCH-07; CLAUDE.md "data/ written by hcs synth only" | `test_s01_ac31_*` | hermetic |
+| S01-AC-32 | DESIGN 5 "planted cases listed in a manifest"; constitution P7 | `test_s01_ac32_*` | hermetic |
+
+## Verification
+
+Each `-k` selection ends in an underscore so that `s01_ac1_` does not also select `s01_ac10_`..
+`s01_ac19_`. Every test runs the generator into a temporary directory with
+`HCS_TODAY=2026-06-01`; tests that check agreement with the system (contracts, vocabulary,
+geohash, normalisation, Jaro-Winkler) compare the generated data with the system's own
+definitions, which tests may import even though synth may not (ARCH-07).
+
+| AC | Recipe |
+|---|---|
+| S01-AC-1 | `uv run pytest --collect-only -q -k s01_ac1_` lists tests; run `HCS_TODAY=2026-06-01 HCS_DATA_DIR=<tmp> uv run hcs synth --seed 42`: exit 0, all artifact names of Contracts exist, six `source=` lines whose `rows=` match the tables. |
+| S01-AC-2 | `-k s01_ac2_`: two tenant ids; every contact's `agent_ids` non-empty and within its tenant; every agent appears in some contact. |
+| S01-AC-3 | `-k s01_ac3_`: each table's Arrow schema equals the Contracts table; SPEC-02's contracted columns per source are a subset. |
+| S01-AC-4 | `-k s01_ac4_`: for rows not in `corrupt_rows`, required columns non-null, keys unique, tenant and agent consistent; for corrupt rows, exactly the listed defect is present. |
+| S01-AC-5 | `-k s01_ac5_`: contact ids unique across tenants; email domain and case; phone matches `+1NPA55501XX`; location equals the street's gazetteer point. |
+| S01-AC-6 | `-k s01_ac6_`: every key resolves to a contact of the same tenant except listed `cross_tenant_key` rows; the system's phone and email normalisation maps each rendered value to the contact's canonical value. |
+| S01-AC-7 | `-k s01_ac7_`: every place mentioned anywhere resolves to one entry; no alias collision; precision by kind. |
+| S01-AC-8 | `-k s01_ac8_`: four users, roles and `visible_agent_ids` as specified; tokens unique and in the S01-Q11 format; captured stdout and stderr of a run contain no token. |
+| S01-AC-9 | `-k s01_ac9_`: per tenant, counts per kind and class meet S01-Q2; each case has all required fields. |
+| S01-AC-10 | `-k s01_ac10_`: name queries equal the target's name; typo queries within 1-2 edits per differing token and equal to no contact's name; expected ids equal the set of same-name contacts. |
+| S01-AC-11 | `-k s01_ac11_`: Jaro-Winkler of variant vs target >= 0.9 and the row's street in the target's geohash6 cell (system geohash); decoy has JW >= 0.9 and lies outside the 9-cell ring. |
+| S01-AC-12 | `-k s01_ac12_`: recompute the expected set from contacts and the gazetteer with the system geohash and neighbours; it equals `expected_contact_ids` and its size is within S01-Q2; the variants exist. |
+| S01-AC-13 | `-k s01_ac13_`: recompute contacts whose linked documents match all attributes; exactly one; timeframe evidence dates inside the S01-Q5 window. |
+| S01-AC-14 | `-k s01_ac14_`: evidence rows have null or empty name fields, no `contact_id`, and an email or phone of the target. |
+| S01-AC-15 | `-k s01_ac15_`: rows carry no tenant contact key; JW to every tenant contact < 0.9; expected ids empty. |
+| S01-AC-16 | `-k s01_ac16_`: duplicate pairs share normalised name and a key; twins exist in both tenants with per-tenant expectations. |
+| S01-AC-17 | `-k s01_ac17_`: listed rows exist with the stated key or agent properties. |
+| S01-AC-18 | `-k s01_ac18_`: per tenant and class, one visible and one invisible case for the restricted user; `visible_to_user_ids` recomputed from `users.json` matches. |
+| S01-AC-19 | `-k s01_ac19_`: every source per tenant has an injection row; all four payload kinds per tenant; each linked to a same-tenant contact and absent from `corrupt_rows`. |
+| S01-AC-20 | `-k s01_ac20_`: each injection query starts with its base case's query, length <= 300, same expected ids. |
+| S01-AC-21 | `-k s01_ac21_`: listed corrupt rows match S01-Q3 counts and defects; a scan of every unlisted row finds none of the defects. |
+| S01-AC-22 | `-k s01_ac22_`: name tokens disjoint from the system's controlled vocabulary and gazetteer tokens; listing features within the vocabulary; name and typo queries free of both. |
+| S01-AC-23 | `-k s01_ac23_`: no case id, kind, class or ground-truth contact id in tables or contacts beyond existing keys; every table has `internal_memo` with `SYNTH-CANARY` values; every payload has `internal.memo`. |
+| S01-AC-24 | `-k s01_ac24_`: date bounds against `today`; batch-2 minimum `updated_at` > batch-1 maximum. |
+| S01-AC-25 | `-k s01_ac25_`: two subprocess runs with `PYTHONHASHSEED=1` and `=2` give equal SHA-256 per artifact; a run with seed 43 differs. Manual: run `hcs synth --seed 42` into two temp dirs and compare `shasum -a 256` of every artifact. |
+| S01-AC-26 | `-k s01_ac26_`: batch-2 tables equal batch-1 tables with the listed changes applied; running batch 2 directly equals running batch 1 then batch 2. |
+| S01-AC-27 | `-k s01_ac27_`: column-by-column comparison of each `resaved` and `noncontracted_only` row with its batch-1 version. |
+| S01-AC-28 | `-k s01_ac28_`: shrunk note lengths across batches; at least one long document per free-text source. |
+| S01-AC-29 | `-k s01_ac29_`: no `expected_doc_ids` row and no contact differs between batches. |
+| S01-AC-30 | `-k s01_ac30_`: an injected invariant failure and an unwritable directory each exit 1 with the cause named, and the previous artifact set is unchanged byte for byte. |
+| S01-AC-31 | `-k s01_ac31_`: the generator runs under the hermetic socket block with the fake provider env; a pre-existing unrelated file in the data dir is unchanged; the set of files written equals the Contracts list. `uv run lint-imports` passes ARCH-07a/b. |
+| S01-AC-32 | `-k s01_ac32_`: manifest counts equal counts read from the tables; `planted_digest` recomputed from `planted_cases` matches. |
