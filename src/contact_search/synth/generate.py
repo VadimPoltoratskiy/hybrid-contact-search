@@ -79,6 +79,7 @@ def generate_batch1(params: Params) -> Dataset:
     plant_names.build(b, ctx)
     plant_semantic.build(b, geography, ctx)
     adversarial.build(b, ctx)
+    plant_semantic.plant_coarse_evidence(b, geography, ctx)
     return b.freeze()
 
 

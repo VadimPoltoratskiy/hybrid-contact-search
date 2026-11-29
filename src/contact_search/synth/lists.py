@@ -192,6 +192,9 @@ LISTING_SENTENCES: Final[tuple[str, ...]] = (
     "Recently serviced heating and cooling systems.",
 )
 
+# The note of the rows that place a coarse location case's expected contacts (plant_semantic).
+COARSE_EVIDENCE_NOTE: Final = "Confirmed the home address on file."
+
 CRM_NOTES: Final[tuple[str, ...]] = (
     "Sent the market report.",
     "Scheduled a follow-up call.",

@@ -155,6 +155,8 @@ def defects_of(row: SourceRow) -> set[str]:
             date.fromisoformat(str(c.get("signin_date") or "").strip())
         except ValueError:
             found.add("bad_date")
+        if not any(str(c.get(col) or "").strip() for col in ("name", "comment", "address_free")):
+            found.add("empty_text")  # SPEC-02 joins exactly these three into the text
     if row.source == "listing_descriptions":
         beds = c.get("beds")
         if not isinstance(beds, int) or not 0 <= beds <= 12:

@@ -279,6 +279,10 @@ def _pad(rng: random.Random, value: str) -> str:
     return (" " + value) if r < 0.12 else (value + " ")
 
 
+# The sign-in columns SPEC-02 joins into the document text (Contracts 1).
+SIGNIN_TEXT_COLUMNS: Final[tuple[str, ...]] = ("name", "comment", "address_free")
+
+
 def make_signin(
     ctx: Ctx, key: int | str, tenant_id: str, rng: random.Random, contact: Contact | None = None
 ) -> dict[str, object]:
@@ -293,7 +297,7 @@ def make_signin(
         elif drop < 0.4:
             phone = ""
     event, updated = _dates(rng, ctx)
-    return {
+    row: dict[str, object] = {
         "signin_id": key,
         "tenant_id": tenant_id,
         "agent_id": rng.choice(contact.agent_ids),
@@ -309,6 +313,11 @@ def make_signin(
         "updated_at": updated,
         "internal_memo": ctx.b.next_canary(),
     }
+    if not any(str(row[col]).strip() for col in SIGNIN_TEXT_COLUMNS):
+        # name, comment and address_free all blank would be an unlisted empty_text row
+        # (S01-AC-21). The fallback draws nothing from ``rng``, so no other row changes.
+        row["name"] = contact.full_name
+    return row
 
 
 def make_payload(

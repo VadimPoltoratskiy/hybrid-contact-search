@@ -225,6 +225,10 @@ def defects_of(row: SourceRow) -> set[str]:
         found.add("missing_event_date")
     if row.source == "open_house_signins" and event_of(row) is None:
         found.add("bad_date")
+    if row.source == "open_house_signins" and not any(
+        str(c.get(col) or "").strip() for col in ("name", "comment", "address_free")
+    ):
+        found.add("empty_text")
     if row.source == "listing_descriptions":
         beds = c.get("beds")
         if not isinstance(beds, int) or not 0 <= beds <= 12:

@@ -219,6 +219,41 @@ def test_s01_ac12_location_expected_set_recomputed(ds_b1: Dataset, gz: Gazetteer
         assert variants[(tenant.tenant_id, "coarse")] >= 1
 
 
+@pytest.mark.parametrize("batch", [1, 2])
+def test_s01_ac12_coarse_expected_contacts_have_place_evidence(
+    batch: int, ds_b1: Dataset, ds_b2: Dataset, gz: Gazetteer
+) -> None:
+    """A coarse place has no point, so the hybrid path finds its expected contacts only through
+    chunks whose own zip or city is the place's (S04-AC-10, S04-AC-20). Every expected contact
+    must therefore have, for each of its agents, a row of that agent keyed to it by
+    ``contact_id`` whose address geocodes, with the system's gazetteer, into the place."""
+    ds = ds_b1 if batch == 1 else ds_b2
+    entries = {e.place_id: e for e in ds.gazetteer}
+    placed: dict[tuple[str, str], set[tuple[str | None, str | None]]] = {}
+    for row in ds.rows["crm_activity"]:
+        obj = support.payload_obj(row)
+        address = obj.get("address") if obj else None
+        if not isinstance(address, str) or not row.columns.get("contact_id"):
+            continue
+        match = gz.lookup(address)
+        if match is None:
+            continue
+        key = (str(row.columns["contact_id"]), str(row.columns["agent_id"]))
+        placed.setdefault(key, set()).add((match.zip, match.city))
+    coarse = [c for c in ds.planted_cases if c.kind == "location_only" and c.variant == "coarse"]
+    assert coarse
+    for case in coarse:
+        assert case.place_id is not None
+        entry = entries[case.place_id]
+        for cid in case.expected_contact_ids:
+            for agent in ds.contact(cid).agent_ids:
+                places = placed.get((cid, agent), set())
+                if entry.kind == "zip":
+                    assert any(z == entry.zip for z, _ in places), (case.case_id, cid, agent)
+                else:
+                    assert any(c == entry.city for _, c in places), (case.case_id, cid, agent)
+
+
 _BEDS_RE = re.compile(r"(\d+)-bed")
 
 

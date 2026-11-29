@@ -17,6 +17,18 @@ def test_s01_ac21_corrupt_rows_listed_and_exclusive(ds_b1: Dataset) -> None:
     support.check_corrupt_rows(ds_b1, Counter({(1, s): 1 for s in SOURCES}))
 
 
+def test_s01_ac21_signins_never_blank_unless_listed(ds_b1: Dataset, ds_b2: Dataset) -> None:
+    """SPEC-02 joins name, comment and address_free into a sign-in's text, so a sign-in with
+    all three blank is dead-lettered as ``empty_text``; synth must never write one unlisted."""
+    for ds in (ds_b1, ds_b2):
+        corrupt = support.corrupt_ids(ds)
+        for row in ds.rows["open_house_signins"]:
+            if row.doc_id in corrupt:
+                continue
+            texts = [str(row.columns.get(col) or "") for col in ("name", "comment", "address_free")]
+            assert any(t.strip() for t in texts), row.doc_id
+
+
 def test_s01_ac4_corrupt_rows_have_only_listed_defect(ds_b1: Dataset) -> None:
     index = support.KeyIndex(ds_b1)
     rows = ds_b1.row_by_doc_id()

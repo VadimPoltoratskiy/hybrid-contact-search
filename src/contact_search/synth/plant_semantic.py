@@ -103,6 +103,59 @@ def plant_locations(
     return out
 
 
+def plant_coarse_evidence(b: Builder, geography: Geography, ctx: warehouse.Ctx) -> None:
+    """Give every expected contact of a ``coarse`` location case a row that places it there.
+
+    A coarse place has no point, so the hybrid lexical retriever is skipped (SPEC-04
+    S04-AC-10) and only chunks whose own ``zip`` or ``city`` equals the place's value are
+    retrieved (S04-AC-20). The expected set comes from the contacts' addresses (S01-AC-12),
+    which background rows never mention, so each expected contact gets one ``crm_activity``
+    row per agent, keyed by ``contact_id`` and carrying the contact's own address. Writing it
+    once per agent keeps it visible to every user who can see the contact under
+    source-row-owner chunk visibility (S02-Q6).
+
+    This runs after every other stage with its own random stream, so it changes no other
+    planted case, row or reservation; it only overwrites free background rows.
+    """
+    for tenant in b.tenants:
+        t = tenant.tenant_id
+        rng = sub_rng(b.params.seed, f"coarse_evidence:{t}")
+        coarse = sorted(
+            (
+                c
+                for c in b.planted_cases
+                if c.tenant_id == t and c.kind == "location_only" and c.variant == "coarse"
+            ),
+            key=lambda c: c.case_id,
+        )
+        for case in coarse:
+            for cid in case.expected_contact_ids:
+                contact = b.contact(cid)
+                if contact.address is None:
+                    raise ValueError(f"coarse expected contact {cid} has no address")
+                street = geography.street(contact.address.street_place_id)
+                for agent in contact.agent_ids:
+                    key = warehouse.take_slot(b, t, "crm_activity", rng)
+                    event = dates.draw_event_date(rng, b.params.today)
+                    canary = b.next_canary()
+                    payload = warehouse.make_payload(
+                        ctx, t, rng, canary, note=lists.COARSE_EVIDENCE_NOTE
+                    )
+                    payload.pop("listing_id", None)
+                    payload["address"] = f"{contact.address.number} {street.name}"
+                    b.rows["crm_activity"][key] = {
+                        "event_id": key,
+                        "tenant_id": t,
+                        "agent_id": agent,
+                        "contact_id": cid,
+                        "event_type": "note_added",
+                        "payload": warehouse.dump_payload(payload),
+                        "event_date": event,
+                        "updated_at": dates.draw_batch1_updated_at(rng, event, b.params.today),
+                        "internal_memo": canary,
+                    }
+
+
 # ---------------------------------------------------------------- descriptive
 
 
