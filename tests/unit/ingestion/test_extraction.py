@@ -191,6 +191,7 @@ def test_s02_ac14_needs_model_when_identity_or_location_unresolved() -> None:
         structured_names=(),
         structured_addresses=("22 Mill Road",),
         zips=(),
+        has_place_mention=False,
     )
     assert needs_model(
         has_free_text=True,
@@ -198,6 +199,7 @@ def test_s02_ac14_needs_model_when_identity_or_location_unresolved() -> None:
         structured_names=(),
         structured_addresses=(),
         zips=(),
+        has_place_mention=False,
     )
     assert needs_model(
         has_free_text=True,
@@ -205,6 +207,7 @@ def test_s02_ac14_needs_model_when_identity_or_location_unresolved() -> None:
         structured_names=(),
         structured_addresses=(),
         zips=(),
+        has_place_mention=False,
     )
 
 
@@ -216,8 +219,9 @@ def test_s02_ac15_no_model_when_resolved_or_no_free_text() -> None:
         {"contact_keys": ContactKeys(), "structured_names": ("Maria Lopez",)},
     ]
     locations = [
-        {"structured_addresses": ("22 Mill Road",), "zips": ()},
-        {"structured_addresses": (), "zips": ("40712",)},
+        {"structured_addresses": ("22 Mill Road",), "zips": (), "has_place_mention": False},
+        {"structured_addresses": (), "zips": ("40712",), "has_place_mention": False},
+        {"structured_addresses": (), "zips": (), "has_place_mention": True},
     ]
     for identity, location in itertools.product(identities, locations):
         assert not needs_model(has_free_text=True, **identity, **location)
@@ -228,4 +232,18 @@ def test_s02_ac15_no_model_when_resolved_or_no_free_text() -> None:
         structured_names=(),
         structured_addresses=(),
         zips=(),
+        has_place_mention=False,
+    )
+
+
+def test_s02_ac39_needs_model_place_mention_resolves_location() -> None:
+    common = {"structured_names": (), "structured_addresses": (), "zips": ()}
+    keyed = ContactKeys(emails=("a@b.example",))
+    assert not needs_model(has_free_text=True, contact_keys=keyed, has_place_mention=True, **common)
+    # Identity is still unresolved without a key, so the model is called.
+    assert needs_model(
+        has_free_text=True, contact_keys=ContactKeys(), has_place_mention=True, **common
+    )
+    assert not needs_model(
+        has_free_text=False, contact_keys=ContactKeys(), has_place_mention=True, **common
     )

@@ -1,10 +1,13 @@
 """Deterministic fakes: the default model provider (A.1, ADR-007).
 
 ``HashingEmbedder`` hashes features with ``hashlib.blake2b`` (never the salted built-in), so the
-same text gives the same vector in every process. ``HeuristicChatModel`` derives its output from
-the gazetteer and the controlled vocabulary. Both are scriptable per input text for adversarial
-and timeout tests, and both record every call. There is no synonym map and no golden-set tuning
-(P7).
+same text gives the same vector in every process. In ``HeuristicChatModel``, query parsing uses
+the gazetteer and the controlled vocabulary; extraction uses only generic patterns and the
+vocabulary, never the gazetteer (ADR-007 amendment 2026-11-29, S02-AC-40), so the fake has no
+place knowledge a real model lacks; person names exclude capitalised runs ending in a
+street-type word (S02-AC-42, decision S02-Q18). Both are scriptable per input text for
+adversarial and timeout tests, and both record every call. There is no synonym map and no
+golden-set tuning (P7).
 """
 
 import asyncio
@@ -142,11 +145,31 @@ _BEDS_RE: Final = re.compile(
 _CAP_TOKEN_RE: Final = re.compile(r"^[A-Z][a-zA-Z'-]*$")
 _WORD_SPAN_RE: Final = re.compile(r"\S+")
 _EDGE_PUNCT: Final = "\"'()[]{}<>,.;:!?"
-_ADDRESS_RE: Final = re.compile(
-    r"\b\d{1,5}\s+(?:[A-Z][a-z]+\s+){1,3}"
-    r"(?:Street|St|Drive|Dr|Lane|Ln|Road|Rd|Avenue|Ave|Court|Ct|Way|Place|Pl|Boulevard|Blvd)\b"
+# The S02-AC-40 street-type words, in pattern order. They build ``_ADDRESS_RE`` and, as
+# ``_STREET_TYPES``, mark capitalised runs that are street names, not person names (S02-AC-42).
+_STREET_TYPE_WORDS: Final = (
+    "Street",
+    "St",
+    "Drive",
+    "Dr",
+    "Lane",
+    "Ln",
+    "Road",
+    "Rd",
+    "Avenue",
+    "Ave",
+    "Court",
+    "Ct",
+    "Way",
+    "Place",
+    "Pl",
+    "Boulevard",
+    "Blvd",
 )
-_HOUSE_NUMBER_BEFORE_RE: Final = re.compile(r"(\d{1,5}[A-Za-z]?)\s+$")
+_STREET_TYPES: Final = frozenset(_STREET_TYPE_WORDS)
+_ADDRESS_RE: Final = re.compile(
+    r"\b\d{1,5}\s+(?:[A-Z][a-z]+\s+){1,3}(?:" + "|".join(_STREET_TYPE_WORDS) + r")\b"
+)
 _SENTENCE_END: Final = (".", "!", "?")
 
 
@@ -207,20 +230,26 @@ class HeuristicChatModel:
 
     # -------------------------------------------------------------- helpers
 
-    def _excluded(self, tok: _Tok, spans: Sequence[tuple[int, int]]) -> bool:
+    def _excluded(
+        self, tok: _Tok, spans: Sequence[tuple[int, int]], *, use_gazetteer: bool = True
+    ) -> bool:
         low = tok.text.lower()
         return (
             _overlaps(tok, spans)
             or low in ALL_TERMS
             or low in STOPWORDS
-            or low in self._gazetteer.place_tokens()
+            or (use_gazetteer and low in self._gazetteer.place_tokens())
         )
 
-    def _capitalised_runs(self, text: str, spans: Sequence[tuple[int, int]]) -> list[list[_Tok]]:
+    def _capitalised_runs(
+        self, text: str, spans: Sequence[tuple[int, int]], *, use_gazetteer: bool = True
+    ) -> list[list[_Tok]]:
         runs: list[list[_Tok]] = []
         current: list[_Tok] = []
         for tok in _tokens(text):
-            if _CAP_TOKEN_RE.match(tok.text) and not self._excluded(tok, spans):
+            if _CAP_TOKEN_RE.match(tok.text) and not self._excluded(
+                tok, spans, use_gazetteer=use_gazetteer
+            ):
                 if current and tok.sentence_start:
                     runs.append(current)
                     current = []
@@ -301,26 +330,23 @@ class HeuristicChatModel:
     # -------------------------------------------------------------- extract_signals
 
     def _heuristic_extract(self, text: str) -> dict[str, object]:
-        found: list[tuple[int, int, str]] = []
-        for start, end, match in self._gazetteer.scan(text):
-            if match.kind != "street":
-                continue
-            before = _HOUSE_NUMBER_BEFORE_RE.search(text[:start])
-            if before is not None:
-                start = before.start(1)
-            found.append((start, end, text[start:end]))
-        for m in _ADDRESS_RE.finditer(text[:4000]):
-            found.append((m.start(), m.end(), m.group()))
+        """Generic patterns and the vocabulary only; never the gazetteer (S02-AC-40).
+
+        Person names exclude capitalised runs ending in a street-type word (S02-AC-42, decision
+        S02-Q18): the whole run is skipped when its last token is exactly one of
+        ``_STREET_TYPE_WORDS``. City and neighbourhood names may still be reported.
+        """
         addresses: list[str] = []
         address_spans: list[tuple[int, int]] = []
-        for start, end, value in sorted(found):
-            address_spans.append((start, end))
-            if value not in addresses:
-                addresses.append(value)
-        location_spans = [(s, e) for s, e, _ in self._gazetteer.scan(text)]
+        for m in _ADDRESS_RE.finditer(text[:4000]):
+            address_spans.append((m.start(), m.end()))
+            if m.group() not in addresses:
+                addresses.append(m.group())
 
         person_names: list[str] = []
-        for run in self._capitalised_runs(text, [*address_spans, *location_spans]):
+        for run in self._capitalised_runs(text, address_spans, use_gazetteer=False):
+            if run[-1].text in _STREET_TYPES:
+                continue
             toks = run[1:] if len(run) >= 3 and run[0].sentence_start else run
             for i in range(0, len(toks) - 1, 2):
                 name = f"{toks[i].text} {toks[i + 1].text}"

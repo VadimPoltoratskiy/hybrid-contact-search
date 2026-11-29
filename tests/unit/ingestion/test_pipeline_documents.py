@@ -224,6 +224,9 @@ async def test_s02_ac21_geocoder_error_is_no_match(run: RunFn, store: InMemoryIn
             self.calls.append(text)
             raise GeocoderError("gazetteer broken")
 
+        async def find_places(self, text: str) -> list[GeoMatch]:
+            raise GeocoderError("gazetteer broken")
+
     geocoder = _Failing()
     out = await run(
         {"listing_descriptions": [listing()]},

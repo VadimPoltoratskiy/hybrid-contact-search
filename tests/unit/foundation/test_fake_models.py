@@ -7,10 +7,17 @@ import sys
 import time
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from contact_search.adapters.fake_models import Delay, HashingEmbedder, HeuristicChatModel
+from contact_search.adapters.fake_models import (
+    _ADDRESS_RE,
+    _STREET_TYPE_WORDS,
+    Delay,
+    HashingEmbedder,
+    HeuristicChatModel,
+)
 from contact_search.adapters.gazetteer import Gazetteer
 from contact_search.domain.models import EvidencePassage
 
@@ -216,3 +223,148 @@ async def test_s00_ac4_scripts_and_call_recording(mini_gazetteer: Gazetteer) -> 
         ("explain", "q"),
     ]
     assert HeuristicChatModel(mini_gazetteer, label="other").model_id == "other"
+
+
+# ---------------------------------------------------------------- S02-AC-40
+
+
+AC40_TEXTS = (
+    "lives at 14 Swallow Drive",
+    "Met at 14 Lakeview Dr and 7 Birchwood Ln",
+    "like this one on Swallow Drive",
+    "like this one on Birchwood Lane",
+    "Dana Pedersen toured Lakeview Drive in Harrow Bay",
+)
+
+
+class _TrapGazetteer(Gazetteer):
+    """Every read raises, to prove that extraction never consults the gazetteer."""
+
+    def scan(self, text: str) -> list[Any]:
+        raise AssertionError("scan")
+
+    def lookup(self, text: str) -> Any:
+        raise AssertionError("lookup")
+
+    def place_tokens(self) -> frozenset[str]:
+        raise AssertionError("place_tokens")
+
+    def place_names(self) -> list[str]:
+        raise AssertionError("place_names")
+
+
+async def _addresses(chat: HeuristicChatModel, text: str) -> object:
+    out = await chat.extract_signals(text, source="showing_notes")
+    assert isinstance(out, dict)
+    return out["addresses"]
+
+
+async def test_s02_ac40_postal_address_reported(fake_chat: HeuristicChatModel) -> None:
+    assert await _addresses(fake_chat, "lives at 14 Swallow Drive") == ["14 Swallow Drive"]
+    assert await _addresses(fake_chat, "Met at 14 Lakeview Dr and 7 Birchwood Ln") == [
+        "14 Lakeview Dr",
+        "7 Birchwood Ln",
+    ]
+
+
+async def test_s02_ac40_bare_street_not_reported(fake_chat: HeuristicChatModel) -> None:
+    assert await _addresses(fake_chat, "like this one on Swallow Drive") == []
+    # Birchwood Lane is a mini_gazetteer street: the gazetteer is not consulted.
+    assert await _addresses(fake_chat, "like this one on Birchwood Lane") == []
+
+
+async def test_s02_ac40_output_independent_of_gazetteer(
+    mini_gazetteer_entries: list[dict[str, Any]],
+) -> None:
+    swallow = {
+        "place_id": "st_9001",
+        "kind": "street",
+        "name": "Swallow Drive",
+        "aliases": ["swallow drive", "swallow dr"],
+        "lat": 30.3400,
+        "lng": -97.8400,
+        "zip": "40713",
+        "city": "Harrow Bay",
+        "neighbourhood": "Old Mill",
+        "precision": "fine",
+    }
+    chats = [
+        HeuristicChatModel(Gazetteer.from_entries(mini_gazetteer_entries)),
+        HeuristicChatModel(Gazetteer.from_entries([])),
+        HeuristicChatModel(Gazetteer.from_entries([*mini_gazetteer_entries, swallow])),
+    ]
+    for text in AC40_TEXTS:
+        outs = [await chat.extract_signals(text, source="showing_notes") for chat in chats]
+        assert outs[0] == outs[1] == outs[2], text
+
+
+async def test_s02_ac40_extract_never_reads_gazetteer(
+    mini_gazetteer_entries: list[dict[str, Any]],
+) -> None:
+    chat = HeuristicChatModel(_TrapGazetteer.from_entries(mini_gazetteer_entries))
+    for text in AC40_TEXTS:
+        out = await chat.extract_signals(text, source="showing_notes")
+        assert isinstance(out, dict)
+    with pytest.raises(AssertionError):
+        await chat.parse_query("pool near Lakeview Drive", today=TODAY)
+
+
+# ---------------------------------------------------------------- S02-AC-42 (P02c-T6)
+
+
+async def _person_names(chat: HeuristicChatModel, text: str) -> object:
+    out = await chat.extract_signals(text, source="showing_notes")
+    assert isinstance(out, dict)
+    return out["person_names"]
+
+
+# Every S02-AC-40 street-type word ends a run; before S02-Q18 each gave ["Copper <word>"].
+AC42_STREET_TEXTS = (
+    "liked the condo at Sparrow Way",
+    "Toured Copper Way",
+    "Toured the house on Lakeview Dr",
+    "Met them on Birchwood Ln.",
+    *(f"Toured Copper {word}" for word in _STREET_TYPE_WORDS),
+)
+
+
+def test_s02_ac42_street_type_words_are_the_ac40_set() -> None:
+    assert len(_STREET_TYPE_WORDS) == 17
+    assert len(AC42_STREET_TEXTS) == 4 + 17
+
+
+@pytest.mark.parametrize("text", AC42_STREET_TEXTS)
+async def test_s02_ac42_street_run_not_a_person_name(
+    fake_chat: HeuristicChatModel, text: str
+) -> None:
+    assert await _person_names(fake_chat, text) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("Met Jane Holloway at the open house", ["Jane Holloway"]),
+        ("Dana Pedersen toured Lakeview Drive in Harrow Bay", ["Dana Pedersen", "Harrow Bay"]),
+        ("Dana Pedersen toured Copper Way.", ["Dana Pedersen"]),
+    ],
+)
+async def test_s02_ac42_ordinary_name_still_reported(
+    fake_chat: HeuristicChatModel, text: str, want: list[str]
+) -> None:
+    assert await _person_names(fake_chat, text) == want
+
+
+async def test_s02_ac42_city_name_may_be_reported(fake_chat: HeuristicChatModel) -> None:
+    out = await fake_chat.extract_signals(
+        "Harrow Bay buyer liked the condo at Sparrow Way", source="showing_notes"
+    )
+    assert isinstance(out, dict)
+    assert out["person_names"] == ["Harrow Bay"]
+    assert out["addresses"] == []
+
+
+def test_s02_ac42_address_pattern_unchanged() -> None:
+    assert _ADDRESS_RE.pattern == (
+        r"\b\d{1,5}\s+(?:[A-Z][a-z]+\s+){1,3}"
+        r"(?:Street|St|Drive|Dr|Lane|Ln|Road|Rd|Avenue|Ave|Court|Ct|Way|Place|Pl|Boulevard|Blvd)\b"
+    )

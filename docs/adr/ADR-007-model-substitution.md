@@ -54,3 +54,24 @@ embedding models are cheaper and support reduced dimensions. Tests must be offli
   `check_embedding_ctx_length=False`. The fake container and the import of
   `contact_search.adapters.openai_models` load none of `langchain_openai`, `openai` or
   `tiktoken` (asserted by tests).
+
+## Amendment 2026-11-29: honest fake extractor
+User-approved (option 3 of the 2026-11-29 investigation). Spec: SPEC-02 S02-AC-40, decision
+S02-Q16; companion to the ADR-004 amendment of the same date.
+
+- **Problem.** `HeuristicChatModel.extract_signals` scanned the gazetteer and reported bare
+  street names as `addresses`. No real model has the synthetic gazetteer, and `gpt-4.1-mini`
+  reports only full postal addresses. The fake therefore had knowledge the real provider lacks,
+  which hid the missing rule-side street detection offline (19 null-geo chunks and 8 eval misses
+  under OpenAI; evidence in the ADR-004 amendment).
+- **Decision.** The fake's extraction no longer consults the gazetteer. Its `addresses` come
+  only from a generic postal-address pattern: a house number, capitalised street words and a
+  street-type suffix (Street, Drive, Lane, Road, Avenue, Court, Way, Place, Boulevard and their
+  abbreviations), as a real model reporting postal addresses would. Place detection from bare
+  names now lives in the rules (ADR-004 amendment), the same for both providers.
+  `HeuristicChatModel.parse_query` is unchanged: query-side place detection is out of scope.
+- **Consequences.** Fake eval numbers may drop. That is the honest result and is not tuned away
+  (P7). Fake and OpenAI results move closer for location-only and possible-new-lead cases. The
+  existing `hcs_fake` database must be rebuilt from scratch for the change to show, because
+  content hashes ignore pipeline logic (ADR-004 amendment). Open refinement (SPEC-02 S02-Q18):
+  without the gazetteer, the fake's person-name heuristic may report a street name as a name.

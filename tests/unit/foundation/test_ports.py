@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Protocol
 
 from contact_search import ports
-from contact_search.domain.models import ChunkDocument, SecurityScope
+from contact_search.domain.models import ChunkDocument, GeoMatch, SecurityScope
 
 SRC = Path(__file__).resolve().parents[3] / "src/contact_search"
 PORT_NAMES = {
@@ -98,3 +98,12 @@ def test_s00_ac8_sec_p2_scope_never_optional() -> None:
         if pattern.search(line)
     ]
     assert hits == []
+
+
+def test_s02_ac37_geocoder_port_declares_find_places() -> None:
+    fn = vars(ports.Geocoder)["find_places"]
+    assert inspect.iscoroutinefunction(fn)
+    assert list(inspect.signature(fn).parameters) == ["self", "text"]
+    hints = typing.get_type_hints(fn)
+    assert hints["text"] is str
+    assert hints["return"] == list[GeoMatch]

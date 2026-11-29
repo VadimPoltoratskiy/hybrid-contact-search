@@ -96,3 +96,40 @@ def test_s00_ac12_invalid_entry_rejected(mini_gazetteer_entries: list[dict[str, 
 def test_s00_ac12_large_input_is_bounded(mini_gazetteer: Gazetteer) -> None:
     assert mini_gazetteer.lookup("x" * 10_000) is None
     assert mini_gazetteer.lookup("lakeview " * 1200) is None
+
+
+# ---------------------------------------------------------------- S02-AC-37 find_places
+
+
+async def test_s02_ac37_find_places_text_order_longest_match(mini_gazetteer: Gazetteer) -> None:
+    found = await mini_gazetteer.find_places("Lakeview Drive near Old Mill in Harrow Bay")
+    assert [m.name for m in found] == ["Lakeview Drive", "Old Mill", "Harrow Bay"]
+
+
+async def test_s02_ac37_find_places_aliases_and_case(mini_gazetteer: Gazetteer) -> None:
+    for text in ("liked lakeview dr", "LAKEVIEW DRIVE"):
+        assert [m.name for m in await mini_gazetteer.find_places(text)] == ["Lakeview Drive"]
+
+
+async def test_s02_ac37_find_places_bounded_to_scan_cap(mini_gazetteer: Gazetteer) -> None:
+    pad = "x" * 3989
+    before = pad + " Mill Road"  # the mention ends at character 3999
+    assert len(before) < 4000
+    assert [m.name for m in await mini_gazetteer.find_places(before)] == ["Mill Road"]
+    after = "x" * 4001 + " Mill Road"  # the mention starts after character 4000
+    assert await mini_gazetteer.find_places(after) == []
+
+
+async def test_s02_ac37_find_places_equals_scan(mini_gazetteer: Gazetteer) -> None:
+    texts = (
+        "pool near Lakeview Drive in Harrow Bay",
+        "Quarry St, then birchwood ln, zip 40713",
+        "Old Mill and Lakeview",
+        "14 Lakeview Dr.",
+    )
+    for text in texts:
+        assert await mini_gazetteer.find_places(text) == [
+            m for _, _, m in mini_gazetteer.scan(text)
+        ]
+    assert await mini_gazetteer.find_places("a quiet street with a big garden") == []
+    assert await mini_gazetteer.find_places("") == []

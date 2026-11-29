@@ -37,9 +37,9 @@ from contact_search.bootstrap.common import (
     resolve_today,
 )
 from contact_search.config import Settings
-from contact_search.domain.models import AuthContext, GeoMatch
+from contact_search.domain.models import AuthContext
 from contact_search.domain.router import build_exclusion_terms
-from contact_search.ports import ChatModel, Embedder
+from contact_search.ports import ChatModel, Embedder, Geocoder
 from contact_search.query.explain import ExplainService
 from contact_search.query.feedback import FeedbackService
 from contact_search.query.parse_cache import ParseCache
@@ -60,10 +60,8 @@ class RegistryLoadError(TokenRegistryError):
         super().__init__(f"token registry {path} missing or malformed")
 
 
-class PlaceNameGeocoder(Protocol):
+class PlaceNameGeocoder(Geocoder, Protocol):
     """``ports.Geocoder`` plus the place names the router excludes from the name class."""
-
-    async def geocode(self, text: str) -> GeoMatch | None: ...
 
     def place_names(self) -> list[str]: ...
 

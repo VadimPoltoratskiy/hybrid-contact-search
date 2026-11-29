@@ -35,6 +35,7 @@ from bson.codec_options import CodecOptions
 from bson.raw_bson import RawBSONDocument
 
 from contact_search import cli
+from contact_search.adapters.gazetteer import Gazetteer
 from contact_search.domain.contracts import SOURCES
 from contact_search.domain.models import ChunkDocument
 
@@ -457,6 +458,25 @@ def test_s02_ac34_contacts_untouched(batch1: Batch1) -> None:
     assert definition_before, "contacts_search is missing"
     assert contacts_after == contacts_before
     assert definition_after == definition_before
+
+
+def test_s02_ac38_synth_street_mentions_have_geohash6(batch1: Batch1, batch1_db: Any) -> None:
+    """S02-AC-38 live-check wording: every chunk that names a gazetteer street gets a cell."""
+    _ok(batch1.run1, "ingest run 1")
+    gazetteer = Gazetteer.from_file(batch1.data_dir / "gazetteer.json")
+    sources = ["showing_notes", "open_house_signins"]
+    street_chunks = 0
+    missing: list[str] = []
+    for chunk in batch1_db["contact_chunks"].find(
+        {"source": {"$in": sources}}, {"chunk_id": 1, "text": 1, "geohash6": 1}
+    ):
+        if not any(m.kind == "street" for _, _, m in gazetteer.scan(chunk["text"])):
+            continue
+        street_chunks += 1
+        if chunk.get("geohash6") is None:
+            missing.append(chunk["chunk_id"])
+    assert street_chunks > 0
+    assert missing == []
 
 
 # ---------------------------------------------------------------- batch 2 (P02b-T3)

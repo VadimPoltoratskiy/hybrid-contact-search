@@ -3,6 +3,9 @@
 Reads the SPEC-01 ``gazetteer.json`` shape: ``{"version": 1, "entries": [...]}``, where each
 entry has ``place_id``, ``kind``, ``name``, ``aliases``, ``lat``, ``lng``, ``zip``, ``city``,
 ``neighbourhood`` and ``precision``. Geohashes are computed from ``lat`` and ``lng``.
+
+``find_places`` exposes ``scan`` through the ``Geocoder`` port for the ingestion rules step
+(S02-AC-37): it returns matched entries only, never the matched text.
 """
 
 import json
@@ -132,6 +135,10 @@ class Gazetteer:
 
     async def geocode(self, text: str) -> GeoMatch | None:
         return self.lookup(text)
+
+    async def find_places(self, text: str) -> list[GeoMatch]:
+        """The ``scan`` entries in text order, without spans (S02-AC-37)."""
+        return [m for _, _, m in self.scan(text)]
 
     def scan(self, text: str) -> list[tuple[int, int, GeoMatch]]:
         """Longest non-overlapping token-span matches, left to right.

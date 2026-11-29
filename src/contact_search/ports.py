@@ -2,6 +2,9 @@
 
 Error contract: store adapters raise ``StoreError`` / ``StoreUnavailable``, model adapters raise
 ``ModelError``, the geocoder raises ``GeocoderError``. Timeouts are applied by the caller.
+
+``Geocoder.find_places`` returns gazetteer entries only, never spans of the scanned text, so
+warehouse text does not cross the port (S02-AC-37, ADR-004 amendment 2026-11-29).
 """
 
 from collections.abc import AsyncIterator, Sequence
@@ -52,6 +55,12 @@ class Embedder(Protocol):
 
 class Geocoder(Protocol):
     async def geocode(self, text: str) -> GeoMatch | None: ...
+
+    async def find_places(self, text: str) -> list[GeoMatch]:
+        """Gazetteer place mentions (streets, neighbourhoods, cities, zips) in the first 4000
+        characters of ``text``, longest non-overlapping match, left to right, in text order.
+        Each item is the matched entry, never text-derived values. Raises ``GeocoderError``."""
+        ...
 
 
 class IngestStore(Protocol):

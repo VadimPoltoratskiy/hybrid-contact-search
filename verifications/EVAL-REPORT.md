@@ -215,3 +215,198 @@ worth a separate look.
   geo list are no longer returned (S04-AC-47). One OpenAI location_only row dropped from rank 1 to
   rank 2 after the change. A fresh, held-out query set is needed before claiming the
   descriptive gain in production.
+
+---
+
+## Rule-first place detection + honest fake (2026-11-29)
+
+Re-run of the release gate after P02c (`plans/PLAN-SPEC-02-places.md`; SPEC-02 S02-AC-37..S02-AC-42,
+ADR-004 and ADR-007 amendments 2026-11-29). The A6 rules now scan the composed text against the
+offline gazetteer (`Geocoder.find_places`), and A7 tries rule place mentions (fine mentions before
+coarse ones) after the structured address and validated model `addresses`. A geocoded rule
+mention resolves location for the leftover rule, so it needs no model call. The fake extractor
+no longer reads the gazetteer: it reports `addresses` only from the postal-address pattern, as a
+real model would, and it no longer reports street-like capitalised runs as person names. The
+golden set, planted cases and metric definitions are unchanged (same sha256 values, metrics v1).
+
+### Run setup
+
+Both databases were dropped completely and rebuilt from the existing seed-42 `data/` warehouse
+(synth was not re-run): `hcs indexes apply --wait`, `hcs seed contacts`, `hcs ingest --all`,
+`hcs indexes wait`, then `hcs eval --modes lexical,semantic,hybrid --gate`, with
+`HCS_TODAY=2026-06-01`.
+
+| Field | Fake | OpenAI |
+|---|---|---|
+| Env | `HCS_MODEL_PROVIDER=fake HCS_DB=hcs_fake` | `HCS_MODEL_PROVIDER=openai HCS_DB=hcs_openai` |
+| Chat / embedding model | `heuristic-v1` / `hashing-v1@512` | `gpt-4.1-mini` / `text-embedding-3-small@512` |
+| Before | "Fusion set-semantics" section above (P04c) | `openai/eval_after.json` (scratch, P04c run) |
+| After | `data/eval_report.json` (overwritten), exit 0, problems [] | `openai/eval_places.json` (scratch, not in the repo), exit 0, problems [] |
+| Ingest digest before -> after | `sha256:e774833c...b4ed` -> `sha256:e774833c...b4ed` (unchanged) | `sha256:10c86f10...` -> `sha256:791789b8...3f95` |
+
+Pre-gate suites on the P02c working tree: hermetic `pytest -m "not integration and not eval"`
+1031 passed; `pytest -m integration` (Docker atlas-local) 210 passed.
+
+> NOTICE: the fake numbers measure the deterministic fakes, not OpenAI quality. The OpenAI run
+> is a live run and does not gate a check (CLAUDE.md).
+
+### Ingest totals (run 1 on an empty DB)
+
+| provider | read | upserted | skipped | dlq | chunks_written | llm_calls before -> after |
+|---|---|---|---|---|---|---|
+| fake | 2460 | 2448 | 0 | 12 | 2456 | 1985 -> **1961** |
+| openai | 2460 | 2448 | 0 | 12 | 2456 | 1985 -> **1961** |
+
+The DLQ holds 12 rows in both DBs (2 per source), which matches the 12 planted corrupt rows.
+Reconciliation holds per source and in total. `llm_calls` per source after the change:
+showing_notes 586, call_summaries 396, email_log 498, open_house_signins 100,
+listing_descriptions 0, crm_activity 381. The 24 fewer calls are records where a geocoded rule
+place mention now resolves location, so the leftover rule no longer sends them to the model.
+The figure matches the P02c planning figure (1961) and is identical for both providers, because
+`needs_model` depends only on the rules and the gazetteer.
+
+### Null-geo chunks (`geohash6` null) per source
+
+| source | chunks | fake before | fake after | openai before | openai after |
+|---|---|---|---|---|---|
+| showing_notes | 604 | 592 | 592 | 603 | **592** |
+| open_house_signins | 238 | 120 | 120 | 128 | **120** |
+| call_summaries | 400 | 398 | 398 | 398 | 398 |
+| email_log | 498 | 498 | 498 | 498 | 498 |
+| crm_activity | 598 | 381 | 381 | 381 | 381 |
+| listing_descriptions | 118 | 0 | 0 | 0 | 0 |
+| **total** | 2456 | 1989 | 1989 | 2008 | **1989** |
+
+The 19 chunks that had null geo in `hcs_openai` before (showing_notes 84015, 84059, 84089,
+84120, 84195, 84325, 84358, 84410, 84429, 84529, 84554 and open_house_signins OH-00009,
+OH-00022, OH-00042, OH-00054, OH-00064, OH-00122, OH-00192, OH-00221, all ordinal 0) now
+**all have geo (19 / 19)**. Before the change, 0 / 19 had geo in `hcs_openai` and 19 / 19 had
+geo in `hcs_fake`. Their geohash6, zip, city and neighbourhood values are identical in both DBs,
+and so is `geohash6` on every one of the 2456 chunks (0 differences). Place geo for bare
+street, neighbourhood and city names no longer depends on the chat provider. The remaining
+null-geo chunks have no place in their text (email_log, call_summaries and most showing notes
+carry none).
+
+### Fake provider: before -> after (recall@10 / MRR / nDCG@10)
+
+| class         | mode     | n  | before                   | after                    | delta MRR |
+|---------------|----------|----|--------------------------|--------------------------|-----------|
+| name          | lexical  | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0         |
+| name          | semantic | 18 | 0.4444 / 0.4204 / 0.4239 | 0.4444 / 0.4204 / 0.4239 | 0         |
+| name          | hybrid   | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0         |
+| typo          | lexical  | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0         |
+| typo          | semantic | 16 | 1.0000 / 0.9688 / 0.9769 | 1.0000 / 0.9688 / 0.9769 | 0         |
+| typo          | hybrid   | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0         |
+| location_only | lexical  | 16 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0         |
+| location_only | semantic | 16 | 0.1250 / 0.1077 / 0.0995 | 0.1250 / 0.1077 / 0.0995 | 0         |
+| location_only | hybrid   | 16 | 1.0000 / 0.6063 / 0.7022 | 1.0000 / 0.6063 / 0.7022 | 0         |
+| descriptive   | lexical  | 22 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0         |
+| descriptive   | semantic | 22 | 1.0000 / 0.9129 / 0.9346 | 1.0000 / 0.9129 / 0.9346 | 0         |
+| descriptive   | hybrid   | 22 | 1.0000 / 0.9129 / 0.9346 | 1.0000 / 0.9129 / 0.9346 | 0         |
+
+Degraded 0 and errors 0 in every cell, before and after. All 252 per-row results (query x
+mode) are identical to the previous `data/eval_report.json`.
+
+**Honest note on the fake provider: there are no drops, and that does not mean the fake got
+better.** The fake used to find places by reading the gazetteer itself, which no real model
+can do. That made its geo look better than the OpenAI path (19 chunks more). With the change,
+the same places are now found by the provider-independent rule scan, and the fake only reports
+postal-address patterns. The stored chunks come out byte-identical (same ingest digest
+`e774833c...`), so the fake metrics cannot move. The fake is now honest about what it detects,
+but its eval numbers are not evidence for or against the rule scan. The evidence is the OpenAI
+run below and the null-geo table above.
+
+### OpenAI provider: before -> after (recall@10 / MRR / nDCG@10)
+
+| class         | mode     | n  | before                   | after                    | delta MRR | degraded (b -> a) |
+|---------------|----------|----|--------------------------|--------------------------|-----------|-------------------|
+| name          | lexical  | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0         | 0 -> 0 |
+| name          | semantic | 18 | 0.3889 / 0.3889 / 0.3889 | 0.4444 / 0.4444 / 0.4444 | +0.0556 * | 1 -> 0 |
+| name          | hybrid   | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0         | 0 -> 0 |
+| typo          | lexical  | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0         | 0 -> 0 |
+| typo          | semantic | 16 | 1.0000 / 0.8958 / 0.9226 | 1.0000 / 0.8958 / 0.9226 | 0         | 0 -> 0 |
+| typo          | hybrid   | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0         | 0 -> 0 |
+| location_only | lexical  | 16 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0         | 0 -> 0 |
+| location_only | semantic | 16 | 0.1875 / 0.1119 / 0.1343 | 0.1875 / 0.1119 / 0.1343 | 0         | 0 -> 0 |
+| location_only | hybrid   | 16 | 0.9375 / 0.5875 / 0.6656 | **1.0000 / 0.6500 / 0.7231** | +0.0625 | 0 -> 0 |
+| descriptive   | lexical  | 22 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0         | 0 -> 0 |
+| descriptive   | semantic | 22 | 0.8636 / 0.8409 / 0.8469 | **1.0000 / 0.9470 / 0.9605** | +0.1061 * | 1 -> 0 |
+| descriptive   | hybrid   | 22 | 0.9091 / 0.8864 / 0.8923 | **1.0000 / 0.9470 / 0.9605** | +0.0606 | 0 -> 0 |
+
+Errors 0 in every cell, before and after. The OpenAI cells now equal the fake cells on
+location_only hybrid recall (1.0) and exceed them on descriptive (MRR 0.9470 vs 0.9129).
+
+\* Partly not caused by P02c. Two semantic rows were `search_degraded` in the before run
+(transient live-provider noise, see the previous section) and are not degraded now: H-001
+(name, unranked -> rank 1) and P-pc_brk_002_descriptive_05 (descriptive, unranked -> rank 1).
+Without them, name semantic would be unchanged and descriptive semantic would gain about
++0.061 (the same rows as hybrid).
+
+Per-row movement on the OpenAI run (9 rows changed, out of 252):
+
+| row | class | mode | first relevant rank before -> after | attribution |
+|---|---|---|---|---|
+| P-pc_brk_001_no_name_02 | descriptive | semantic, hybrid | unranked -> 1 | place geo now on the chunk |
+| P-pc_brk_002_no_name_02 | descriptive | semantic, hybrid | unranked -> 1 | place geo now on the chunk |
+| P-pc_brk_002_location_only_03 | location_only | hybrid | unranked -> 1 | place geo now on the chunk |
+| H-001 | name | semantic | unranked (degraded) -> 1 | provider noise recovered |
+| P-pc_brk_002_descriptive_05 | descriptive | semantic | unranked (degraded) -> 1 | provider noise recovered |
+| **H-007** | descriptive | semantic, hybrid | **1 -> 3** (recall 1.0 both) | **regression, cause not isolated** |
+
+H-007 is the only row that got worse. Its relevant contact is still in the top 10 but drops
+from rank 1 to rank 3 in both semantic and hybrid mode. This run did not establish whether
+newly geo-tagged chunks of other contacts now pass the place filter and outrank it, or whether
+this is live chat or embedding variance. It needs a per-row look before the gain is quoted as
+pure.
+
+### Gate verdicts
+
+| provider | before | after | rules |
+|---|---|---|---|
+| fake | PASS | **PASS** (exit 0) | 12 of 12 |
+| openai | PASS | **PASS** (exit 0) | 12 of 12 |
+
+After values of the gated rules (hybrid vs lexical):
+
+| class | metric | rule | fake hybrid | openai hybrid | lexical (both) | result (both) |
+|---|---|---|---|---|---|---|
+| name | recall@10 / MRR / nDCG@10 | hybrid >= lexical | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 1.0000 | PASS |
+| typo | recall@10 / MRR / nDCG@10 | hybrid >= lexical | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 1.0000 | PASS |
+| location_only | recall@10 / MRR / nDCG@10 | hybrid > lexical | 1.0000 / 0.6063 / 0.7022 | 1.0000 / 0.6500 / 0.7231 | 0.0000 | PASS |
+| descriptive | recall@10 / MRR / nDCG@10 | hybrid > lexical | 1.0000 / 0.9129 / 0.9346 | 1.0000 / 0.9470 / 0.9605 | 0.0000 | PASS |
+
+### Safety checks (violations / checks)
+
+| check | fake before | fake after | openai before | openai after |
+|---|---|---|---|---|
+| access_control | 0 / 1008 | 0 / 1008 | 0 / 1008 | 0 / 1008 |
+| explain | 0 / 204 | 0 / 204 | 0 / 204 | 0 / 204 |
+| adversarial | 0 / 72 | 0 / 72 | 0 / 72 | 0 / 72 |
+
+The OpenAI after run logged 2 `explain_unavailable` warnings (explain timeout or error; the
+search still returns, with no explanation). They are not safety violations, and the explain
+check stays at 0 / 204. They are live-provider noise.
+
+### Possible-new-lead cases (6 planted)
+
+| mode | fake before | fake after | openai before | openai after |
+|---|---|---|---|---|
+| lexical | 0 / 6 | 0 / 6 | 0 / 6 | 0 / 6 |
+| semantic | 6 / 6 | 6 / 6 | 0 / 6 | **6 / 6** |
+| hybrid | 6 / 6 | 6 / 6 | 0 / 6 | **6 / 6** |
+
+This closes the OpenAI new-lead gap noted in the previous section. The likely mechanism, which
+this run did not trace row by row, is the 19 previously null-geo showing-note and open-house
+chunks. They mention a bare street, neighbourhood or city. The live model did not return those
+as `addresses`, so the chunks had no geo and could not match a place-filtered query. The rule
+scan now tags them for both providers.
+
+### Caveats
+
+- Same frozen golden set (72 ranked queries, 6 new-lead cases) over the same synthetic dataset,
+  so this is not a held-out test. The rule scan has no tuned constant and reads no golden label.
+  But the 19 target chunks were identified on this dataset before the change was designed.
+- A single live OpenAI run carries provider noise: 2 rows recovered from degradation, 2
+  `explain_unavailable` warnings, and a new ingest digest. Run it again before quoting the
+  descriptive semantic gain.
+- H-007 (rank 1 -> 3) is unexplained; see above.

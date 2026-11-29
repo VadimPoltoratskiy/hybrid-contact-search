@@ -5,10 +5,13 @@ record, the per-source loop, the per-document steps, reconciliation, watermarks,
 the report lines and the exit code. ``bootstrap/ingest.py`` only builds the dependencies and
 prints the outcome.
 
-Per document (file order): doc state (A4: tenant conflict, hash skip), rules (A6 step 1), at
-most one chat-model call for leftovers (A6), merge, gazetteer geo (A7), tenant-scoped entity
-resolution (A8), chunking with the embed header (A5, A9), batched embedding (A9), write then
-shrink-delete then hash commit (A10).
+Per document (file order): doc state (A4: tenant conflict, hash skip), rules plus the gazetteer
+place scan (A6 step 1), at most one chat-model call for leftovers (A6), merge, gazetteer geo (A7:
+structured and model addresses, then rule place mentions, fine first and then coarse, each in
+text order, then zips; S02-AC-37, S02-AC-41),
+tenant-scoped entity resolution (A8), chunking with the embed header (A5, A9), batched embedding
+(A9), write then shrink-delete then hash commit (A10). Place mentions only select a gazetteer
+entry for the geo fields; they never set keys, links or scope (S02-AC-18, S02-AC-37).
 
 Failure handling (AC-12): each document runs inside one ``except Exception`` boundary that
 dead-letters it with the stage being run and continues. ``StoreUnavailable`` is re-raised past
@@ -267,6 +270,20 @@ def _geo_fields(match: GeoMatch | None) -> _Geo:
     return _Geo(match.zip, match.city, match.neighbourhood)
 
 
+def _first_mention(mentions: Sequence[GeoMatch]) -> GeoMatch | None:
+    """The rule place mention A7 tries: fine first, then coarse (Contracts 5, S02-Q17, S02-AC-41).
+
+    ``mentions`` is the scan result in text order. The first mention whose gazetteer precision is
+    ``"fine"`` (street or neighbourhood) wins; with none, the first coarse mention (city or zip)
+    wins; with no mentions, ``None``. Precision is read only from the ``GeoMatch`` the gazetteer
+    gave, never re-derived from ``kind`` or from text, and no mention is geocoded again.
+    """
+    for mention in mentions:
+        if mention.precision == "fine":
+            return mention
+    return mentions[0] if mentions else None
+
+
 def _distinct(values: Sequence[str]) -> list[str]:
     out: list[str] = []
     for value in values:
@@ -385,6 +402,7 @@ class _Run:
             phones=tuple(sorted({*doc.contact_keys.phones, *found.phones})),
         )
         zips = _distinct([doc.structured.zip or "", *found.zips])
+        mentions = await self._place_mentions(doc)
         validated: extraction.ValidatedSignals | None = None
         if extraction.needs_model(
             has_free_text=normalised.has_free_text,
@@ -392,13 +410,21 @@ class _Run:
             structured_names=doc.structured.person_names,
             structured_addresses=doc.structured.addresses,
             zips=zips,
+            has_place_mention=bool(mentions),
         ):
             validated = await self._extract(doc, counts)
         signals = extraction.merge_signals(found, doc.structured, validated)
 
-        # A7: geo from the gazetteer only (ADR-009); first match in Contracts 5 order.
+        # A7: geo from the gazetteer only (ADR-009); first match in Contracts 5 order:
+        # structured then model addresses, rule place mentions (fine first and then coarse,
+        # each in text order), zips (S02-AC-37, S02-AC-41).
         self._stage = "resolve"
-        geo = _geo_fields(await self._geocode(doc.doc_id, [*signals.addresses, *zips]))
+        match = await self._geocode(doc.doc_id, signals.addresses)
+        if match is None:
+            match = _first_mention(mentions)
+        if match is None:
+            match = await self._geocode(doc.doc_id, zips)
+        geo = _geo_fields(match)
 
         # A8: links, always inside the document's tenant (S02-AC-22..24).
         links, contact_ids = await self._links(doc, keys, signals.person_names, geo.geohash6)
@@ -430,6 +456,14 @@ class _Run:
                 "extraction drop doc_id=%s field=%s reason=%s", drop.doc_id, drop.field, drop.reason
             )
         return validated
+
+    async def _place_mentions(self, doc: CanonicalDocument) -> list[GeoMatch]:
+        """The rule place scan (S02-AC-37); a geocoder error means no mentions (S02-AC-21)."""
+        try:
+            return await self.deps.geocoder.find_places(doc.text)
+        except GeocoderError as exc:
+            logger.info("geocoder error doc_id=%s error=%s", doc.doc_id, type(exc).__name__)
+            return []
 
     async def _geocode(self, doc_id: str, candidates: Sequence[str]) -> GeoMatch | None:
         for text in _distinct(candidates):

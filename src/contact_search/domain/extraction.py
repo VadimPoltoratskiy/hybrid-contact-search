@@ -279,11 +279,17 @@ def needs_model(
     structured_names: Sequence[str],
     structured_addresses: Sequence[str],
     zips: Sequence[str],
+    has_place_mention: bool,
 ) -> bool:
-    """The leftover rule (decision S02-Q2, S02-AC-14, S02-AC-15)."""
+    """The leftover rule (decisions S02-Q2, S02-Q16; S02-AC-14, S02-AC-15, S02-AC-39).
+
+    ``has_place_mention`` is true when the rules step's gazetteer scan found a place mention;
+    it resolves location like a structured address or a zip. It is a required keyword so that
+    no call site can forget it.
+    """
     has_key = bool(contact_keys.contact_id or contact_keys.emails or contact_keys.phones)
     identity_unresolved = not has_key and not structured_names
-    location_unresolved = not structured_addresses and not zips
+    location_unresolved = not structured_addresses and not zips and not has_place_mention
     return has_free_text and (identity_unresolved or location_unresolved)
 
 

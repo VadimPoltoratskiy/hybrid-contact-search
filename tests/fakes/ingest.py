@@ -339,6 +339,36 @@ def default_places() -> dict[str, GeoMatch]:
     }
 
 
+# P02c places (S02-AC-37..39): each fine street sits in its own geohash6 cell.
+SPARROW_WAY: Final = geo_match(
+    "Sparrow Way", 30.3480, -97.8450, zip="40713", city="Harrow Bay", neighbourhood="Old Mill"
+)
+COPPER_WAY: Final = geo_match(
+    "Copper Way", 30.3000, -97.8300, zip="40712", city="Harrow Bay", neighbourhood="Lakeview"
+)
+LAKEVIEW_NBHD: Final = geo_match(
+    "Lakeview",
+    30.3139,
+    -97.8107,
+    kind="neighbourhood",
+    zip="40712",
+    city="Harrow Bay",
+    neighbourhood="Lakeview",
+)
+
+
+def street_places() -> dict[str, GeoMatch]:
+    """``default_places()`` plus two bare-street test places and a neighbourhood."""
+    return {
+        **default_places(),
+        "sparrow way": SPARROW_WAY,
+        "sparrow wy": SPARROW_WAY,
+        "copper way": COPPER_WAY,
+        "copper wy": COPPER_WAY,
+        "lakeview": LAKEVIEW_NBHD,
+    }
+
+
 SAMPLE_CONTACTS: Final = (
     DirectoryContact(
         tenant_id="brk_001",
@@ -399,12 +429,24 @@ def sample_gazetteer() -> Gazetteer:
 
 class StaticGeocoder:
     """Implements ``Geocoder`` with an exact normalised-text table (one retry without a house
-    number, like the gazetteer adapter). Records every call."""
+    number, like the gazetteer adapter). Records every call.
 
-    def __init__(self, table: Mapping[str, GeoMatch] | None = None) -> None:
+    ``calls`` holds ``geocode`` inputs only; ``find_places`` inputs go to ``place_calls`` and,
+    when an ``events`` list is given, as ``("find_places", text)`` to it. ``find_places`` scans
+    with a ``Gazetteer`` built from the same table, so it equals the adapter's scan."""
+
+    def __init__(
+        self,
+        table: Mapping[str, GeoMatch] | None = None,
+        *,
+        events: list[tuple[str, str]] | None = None,
+    ) -> None:
         source = default_places() if table is None else table
         self._table = {normalize_place(k): v for k, v in source.items()}
+        self._gazetteer = Gazetteer(list(dict.fromkeys(self._table.values())), self._table)
         self.calls: list[str] = []
+        self.place_calls: list[str] = []
+        self.events = events
 
     async def geocode(self, text: str) -> GeoMatch | None:
         self.calls.append(text)
@@ -415,6 +457,12 @@ class StaticGeocoder:
             if head.isdigit() and rest:
                 hit = self._table.get(rest)
         return hit
+
+    async def find_places(self, text: str) -> list[GeoMatch]:
+        self.place_calls.append(text)
+        if self.events is not None:
+            self.events.append(("find_places", text))
+        return [m for _, _, m in self._gazetteer.scan(text)]
 
 
 # ---------------------------------------------------------------- model spies
