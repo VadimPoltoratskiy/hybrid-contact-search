@@ -1,0 +1,16 @@
+{
+  "mappings": {
+    "dynamic": false,
+    "fields": {
+      "first_name": { "type": "string" },
+      "last_name": { "type": "string" },
+      "email": { "type": "token", "normalizer": "lowercase" },
+      "phone": { "type": "token" },
+      "tenant_id": { "type": "token" },
+      "agent_ids": { "type": "token" },
+      "zip": { "type": "token" },
+      "city": { "type": "token" },
+      "address": { "type": "document", "fields": { "location": { "type": "geo" } } }
+    }
+  }
+}

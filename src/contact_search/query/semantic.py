@@ -1,0 +1,285 @@
+"""The semantic branch of a hybrid search (DESIGN B2-B5, AC-2, AC-5, AC-9). Domain and ports only.
+
+``parse_and_plan`` parses (cache hit or one bounded model call), validates through
+``validate_parsed_query`` (SEC-P3), geocodes on the server and derives the hybrid lexical query,
+so the service can start the lexical retriever while ``retrieve`` embeds once, runs filtered
+vector retrieval with relaxation (the same vector every time), groups chunks and hydrates the
+semantic contacts under the scope (D6).
+
+Failures: a model or embedder failure, a bad vector or any vector-store error returns
+``Degraded``; a hydration ``StoreError`` propagates (503). Both bounds (``parse_timeout_ms`` on
+the parse call, ``search_timeout_ms`` on the whole branch) give ``Degraded(cause="timeout")``.
+"""
+
+import asyncio
+import logging
+from dataclasses import dataclass
+from datetime import date
+from typing import Final, Literal
+
+from contact_search.domain.contracts import RelaxationStep
+from contact_search.domain.filters import (
+    GEO_RADIUS_M,
+    LocationPlan,
+    embed_text,
+    location_filter,
+    validate_parsed_query,
+    validate_query_vector,
+)
+from contact_search.domain.fusion import Grouping, group_chunks
+from contact_search.domain.models import (
+    ContactRef,
+    GeoCircle,
+    GeoMatch,
+    LexicalQuery,
+    ParsedQuery,
+    SecurityScope,
+    VectorHit,
+    VectorQuery,
+)
+from contact_search.domain.relaxation import RELAXATION_THRESHOLD, apply_step, plan_steps
+from contact_search.ports import ChatModel, Embedder, Geocoder, SearchStore
+from contact_search.query.parse_cache import ParseCache
+
+LEXICAL_LIMIT: Final = 50
+NUM_CANDIDATES: Final = 200
+VECTOR_LIMIT: Final = 50
+
+logger = logging.getLogger("contact_search.query")
+
+type DegradeCause = Literal["timeout", "error"]
+
+
+def log_event(level: int, event: str, **fields: object) -> None:
+    """One structured record on ``contact_search.query``; fields never carry text or tokens."""
+    logger.log(level, event, extra={"event": event, **fields})
+
+
+@dataclass(frozen=True)
+class SearchPlan:
+    parsed: ParsedQuery
+    malformed: bool
+    location: LocationPlan | None
+    lexical: LexicalQuery | None
+    text: str  # the text to embed
+
+
+@dataclass(frozen=True)
+class Degraded:
+    cause: DegradeCause
+    stage: str
+    plan: SearchPlan | None = None
+
+
+@dataclass(frozen=True)
+class SemanticOutcome:
+    parsed: ParsedQuery
+    location_plan: LocationPlan | None
+    lexical_spec: LexicalQuery | None
+    vector_spec: VectorQuery
+    hits: tuple[VectorHit, ...]
+    relaxations: tuple[RelaxationStep, ...]
+    grouping: Grouping
+    hydrated: tuple[ContactRef, ...]
+    embed_calls: int
+    vector_calls: int
+
+
+class SemanticBranch:
+    def __init__(
+        self,
+        store: SearchStore,
+        chat: ChatModel,
+        embedder: Embedder,
+        geocoder: Geocoder,
+        *,
+        parse_timeout_ms: int,
+        search_timeout_ms: int,
+        embed_dims: int,
+        link_confidence_min: float,
+        today: date,
+        cache: ParseCache | None = None,
+    ) -> None:
+        self._store = store
+        self._chat = chat
+        self._embedder = embedder
+        self._geocoder = geocoder
+        self._parse_timeout_ms = parse_timeout_ms
+        self._search_timeout_ms = search_timeout_ms
+        self._embed_dims = embed_dims
+        self._link_min = link_confidence_min
+        self._today = today
+        self._cache = cache if cache is not None else ParseCache()
+
+    def deadline(self) -> float:
+        """The loop time by which the whole semantic path must finish (S04-AC-35)."""
+        return asyncio.get_running_loop().time() + self._search_timeout_ms / 1000
+
+    def _degrade(
+        self, cause: DegradeCause, stage: str, search_id: str, plan: SearchPlan | None = None
+    ) -> Degraded:
+        log_event(logging.WARNING, "search_degraded", search_id=search_id, cause=cause, stage=stage)
+        return Degraded(cause=cause, stage=stage, plan=plan)
+
+    # -------------------------------------------------------------- parse and plan
+
+    async def parse_and_plan(
+        self, normalized: str, *, search_id: str, deadline: float
+    ) -> SearchPlan | Degraded:
+        if self._parse_timeout_ms <= 0:  # asyncio.timeout(0) would let a fast call finish
+            return self._degrade("timeout", "parse", search_id)
+        parsed = self._cache.get(normalized, self._today)
+        malformed = False
+        if parsed is None:
+            loop = asyncio.get_running_loop()
+            parse_deadline = min(deadline, loop.time() + self._parse_timeout_ms / 1000)
+            try:
+                async with asyncio.timeout_at(parse_deadline):
+                    raw = await self._chat.parse_query(normalized, today=self._today)
+            except TimeoutError:
+                return self._degrade("timeout", "parse", search_id)
+            except Exception:  # ModelError or any provider failure: degrade, never 500
+                return self._degrade("error", "parse", search_id)
+            result = validate_parsed_query(raw, today=self._today)
+            for drop in result.drops:
+                log_event(
+                    logging.INFO,
+                    "parse_field_dropped",
+                    search_id=search_id,
+                    field=drop.field,
+                    reason=drop.reason,
+                )
+            if result.malformed:
+                log_event(logging.INFO, "parse_malformed", search_id=search_id, reason="malformed")
+            else:
+                self._cache.put(normalized, self._today, result.parsed)
+            parsed = result.parsed
+            malformed = result.malformed
+
+        location: LocationPlan | None = None
+        if parsed.location_text is not None:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    location = await self._locate(parsed.location_text)
+            except TimeoutError:
+                return self._degrade("timeout", "geocode", search_id)
+            if location is None:
+                log_event(
+                    logging.INFO,
+                    "parse_field_dropped",
+                    search_id=search_id,
+                    field="location_text",
+                    reason="not_geocodable",
+                )
+        return SearchPlan(
+            parsed=parsed,
+            malformed=malformed,
+            location=location,
+            lexical=_hybrid_lexical(parsed, location),
+            text=embed_text(parsed, normalized),
+        )
+
+    async def _locate(self, text: str) -> LocationPlan | None:
+        match: GeoMatch | None
+        try:
+            match = await self._geocoder.geocode(text)
+        except TimeoutError:
+            raise
+        except Exception:  # GeocoderError or any failure drops the location (S04-AC-21)
+            match = None
+        return location_filter(match) if match is not None else None
+
+    # -------------------------------------------------------------- retrieve
+
+    async def retrieve(
+        self, scope: SecurityScope, plan: SearchPlan, *, search_id: str, deadline: float
+    ) -> SemanticOutcome | Degraded:
+        stage = "embed"
+        embed_calls = 0
+        vector_calls = 0
+        try:
+            async with asyncio.timeout_at(deadline):
+                try:
+                    embed_calls += 1
+                    raw_vector = await self._embedder.embed_query(plan.text)
+                except TimeoutError:
+                    raise
+                except Exception:
+                    return self._degrade("error", "embed", search_id, plan)
+                vector = validate_query_vector(raw_vector, dims=self._embed_dims)
+                if vector is None:
+                    return self._degrade("error", "embed", search_id, plan)
+
+                stage = "vector"
+                spec = VectorQuery(
+                    vector=vector,
+                    location=plan.location.vector if plan.location is not None else None,
+                    features=plan.parsed.property.features,
+                    timeframe=plan.parsed.timeframe,
+                    num_candidates=NUM_CANDIDATES,
+                    limit=VECTOR_LIMIT,
+                )
+                relaxations: list[RelaxationStep] = []
+                try:
+                    vector_calls += 1
+                    hits = await self._store.vector_search(scope, spec)
+                    for step in plan_steps(spec, plan.location):
+                        if len(hits) >= RELAXATION_THRESHOLD:
+                            break
+                        spec = apply_step(spec, step, plan.location)
+                        relaxations.append(step)
+                        vector_calls += 1
+                        hits = await self._store.vector_search(scope, spec)
+                except TimeoutError:
+                    raise
+                except Exception:  # StoreError, an index not queryable, any driver failure
+                    return self._degrade("error", "vector", search_id, plan)
+
+                stage = "hydrate"
+                grouping = group_chunks(hits, link_min=self._link_min)
+                ids = sorted(grouping.contacts)
+                refs = await self._store.hydrate_contacts(scope, ids) if ids else []
+        except TimeoutError:
+            return self._degrade("timeout", stage, search_id, plan)
+
+        hydrated: dict[str, ContactRef] = {}
+        for ref in refs:
+            if ref.contact_id in grouping.contacts:
+                hydrated.setdefault(ref.contact_id, ref)
+        return SemanticOutcome(
+            parsed=plan.parsed,
+            location_plan=plan.location,
+            lexical_spec=plan.lexical,
+            vector_spec=spec,
+            hits=tuple(hits),
+            relaxations=tuple(relaxations),
+            grouping=grouping,
+            hydrated=tuple(hydrated[cid] for cid in sorted(hydrated)),
+            embed_calls=embed_calls,
+            vector_calls=vector_calls,
+        )
+
+    async def run(
+        self, scope: SecurityScope, normalized: str, *, search_id: str
+    ) -> SemanticOutcome | Degraded:
+        deadline = self.deadline()
+        plan = await self.parse_and_plan(normalized, search_id=search_id, deadline=deadline)
+        if isinstance(plan, Degraded):
+            return plan
+        return await self.retrieve(scope, plan, search_id=search_id, deadline=deadline)
+
+
+def _hybrid_lexical(parsed: ParsedQuery, location: LocationPlan | None) -> LexicalQuery | None:
+    """The hybrid lexical query, or ``None`` when ``should`` would be empty (S04-AC-10)."""
+    near: GeoCircle | None = None
+    if location is not None and location.lexical_point is not None:
+        lat, lng = location.lexical_point
+        near = GeoCircle(lat=lat, lng=lng, radius_m=GEO_RADIUS_M)
+    if parsed.name_fragment is None and near is None:
+        return None
+    return LexicalQuery(
+        name_text=parsed.name_fragment,
+        near=near,
+        coarse=location.lexical_equality if location is not None else None,
+        limit=LEXICAL_LIMIT,
+    )

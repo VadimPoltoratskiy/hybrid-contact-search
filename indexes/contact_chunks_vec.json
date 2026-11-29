@@ -1,0 +1,16 @@
+{
+  "fields": [
+    { "type": "vector", "path": "embedding", "numDimensions": 512, "similarity": "cosine" },
+    { "type": "filter", "path": "tenant_id" },
+    { "type": "filter", "path": "agent_ids" },
+    { "type": "filter", "path": "zip" },
+    { "type": "filter", "path": "city" },
+    { "type": "filter", "path": "neighbourhood" },
+    { "type": "filter", "path": "geohash5" },
+    { "type": "filter", "path": "geohash6" },
+    { "type": "filter", "path": "property_type" },
+    { "type": "filter", "path": "features" },
+    { "type": "filter", "path": "intent" },
+    { "type": "filter", "path": "event_date" }
+  ]
+}
