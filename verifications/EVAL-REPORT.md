@@ -410,3 +410,183 @@ scan now tags them for both providers.
   `explain_unavailable` warnings, and a new ingest digest. Run it again before quoting the
   descriptive semantic gain.
 - H-007 (rank 1 -> 3) is unexplained; see above.
+
+## Tiered relaxation (2026-11-29)
+
+Re-run of the release gate after P04d (`plans/PLAN-SPEC-04-tiered.md`; SPEC-04 S04-AC-50..S04-AC-53,
+S04-Q24, ADR-013). Every vector call of the relaxation loop is now a tier: tier 0 is the
+unrelaxed call, and tier i is the call after the i-th relaxation step. The semantic branch takes
+the union of all calls. Each chunk keeps the tier and raw score of the first (strictest) call
+that returned it. The union is ordered by tier, then by score descending, then by `chunk_id`,
+and capped at 50. Contacts rank by their best (tier, score) pair. Raw scores are never compared
+across tiers. The golden set, planted cases and metric definitions are unchanged
+(hand `c40d2197...a788c`, planted `81ffcefe...ec02ad`, metrics v1).
+
+### Run setup
+
+No DB was dropped or re-ingested: both DBs are exactly as the "Rule-first place detection"
+run left them, so the stored chunks and vectors are the same. Only query-time code changed.
+`HCS_TODAY=2026-06-01`.
+
+| Field | Fake | OpenAI |
+|---|---|---|
+| Env | `HCS_MODEL_PROVIDER=fake HCS_DB=hcs_fake` | `HCS_MODEL_PROVIDER=openai HCS_DB=hcs_openai` |
+| Chat / embedding model | `heuristic-v1` / `hashing-v1@512` | `gpt-4.1-mini` / `text-embedding-3-small@512` |
+| Before | "Rule-first place detection" section above; copy kept as `fake_before_tiered.json` (scratch) | `openai/eval_places.json` (scratch, P02c run) |
+| After | `data/eval_report.json` (overwritten), exit 0, problems [] | `openai/eval_tiered.json` (scratch, not in the repo), exit 0, problems [] |
+
+Pre-gate suites on the P04d working tree: hermetic `pytest -m "not integration and not eval"`
+1058 passed (1031 before plus the new S04-AC-50..53 tests); `pytest -m integration`
+(Docker atlas-local) 210 passed.
+
+> NOTICE: the fake numbers measure the deterministic fakes, not OpenAI quality. The OpenAI run
+> is a live run and does not gate a check (CLAUDE.md).
+
+### Fake provider: before -> after (recall@10 / MRR / nDCG@10)
+
+| class         | mode     | n  | before                   | after                        | delta MRR |
+|---------------|----------|----|--------------------------|------------------------------|-----------|
+| name          | lexical  | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         |
+| name          | semantic | 18 | 0.4444 / 0.4204 / 0.4239 | 0.4444 / 0.4204 / 0.4239     | 0         |
+| name          | hybrid   | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         |
+| typo          | lexical  | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         |
+| typo          | semantic | 16 | 1.0000 / 0.9688 / 0.9769 | 1.0000 / 0.9688 / 0.9769     | 0         |
+| typo          | hybrid   | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         |
+| location_only | lexical  | 16 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000     | 0         |
+| location_only | semantic | 16 | 0.1250 / 0.1077 / 0.0995 | 0.1250 / 0.1075 / 0.0995     | -0.0002   |
+| location_only | hybrid   | 16 | 1.0000 / 0.6063 / 0.7022 | 1.0000 / **0.5750 / 0.6854** | -0.0313   |
+| descriptive   | lexical  | 22 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000     | 0         |
+| descriptive   | semantic | 22 | 1.0000 / 0.9129 / 0.9346 | 1.0000 / **0.9773 / 0.9832** | +0.0644   |
+| descriptive   | hybrid   | 22 | 1.0000 / 0.9129 / 0.9346 | 1.0000 / **0.9773 / 0.9832** | +0.0644   |
+
+Degraded 0 and errors 0 in every cell, before and after. These are exactly the figures the
+P04d planning prototype measured (Open questions #6), so the landed code matches the planned
+rule. 8 of 252 rows changed, all deterministic (no live provider is involved):
+
+| row | class | mode | first relevant rank before -> after | direction |
+|---|---|---|---|---|
+| **H-007** | descriptive | semantic, hybrid | 3 -> 1 | better |
+| H-008 | descriptive | semantic, hybrid | 2 -> 1 | better |
+| H-016 | descriptive | semantic, hybrid | 4 -> 2 | better |
+| P-pc_brk_002_location_only_03 | location_only | hybrid | 1 -> 2 | worse |
+| P-pc_brk_001_location_only_05 | location_only | semantic | 18 -> 19 | worse (outside top 10 both times) |
+
+### OpenAI provider: before -> after (recall@10 / MRR / nDCG@10)
+
+| class         | mode     | n  | before                   | after                        | delta MRR | degraded (b -> a) |
+|---------------|----------|----|--------------------------|------------------------------|-----------|-------------------|
+| name          | lexical  | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         | 0 -> 0 |
+| name          | semantic | 18 | 0.4444 / 0.4444 / 0.4444 | 0.3333 / 0.3333 / 0.3333     | -0.1111 * | 0 -> 2 |
+| name          | hybrid   | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         | 0 -> 0 |
+| typo          | lexical  | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         | 0 -> 0 |
+| typo          | semantic | 16 | 1.0000 / 0.8958 / 0.9226 | 1.0000 / 0.8958 / 0.9226     | 0         | 0 -> 0 |
+| typo          | hybrid   | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         | 0 -> 0 |
+| location_only | lexical  | 16 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000     | 0         | 0 -> 0 |
+| location_only | semantic | 16 | 0.1875 / 0.1119 / 0.1343 | 0.1875 / 0.1111 / 0.1343     | -0.0009   | 0 -> 0 |
+| location_only | hybrid   | 16 | 1.0000 / 0.6500 / 0.7231 | **0.9375 / 0.5562 / 0.6464** | -0.0938   | 0 -> 0 |
+| descriptive   | lexical  | 22 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000     | 0         | 0 -> 0 |
+| descriptive   | semantic | 22 | 1.0000 / 0.9470 / 0.9605 | 1.0000 / **0.9773 / 0.9832** | +0.0303   | 0 -> 0 |
+| descriptive   | hybrid   | 22 | 1.0000 / 0.9470 / 0.9605 | 1.0000 / **0.9773 / 0.9832** | +0.0303   | 0 -> 0 |
+
+Errors 0 in every cell, before and after. The descriptive cells now equal the fake cells
+exactly (0.9773 / 0.9832 in both providers).
+
+\* Not caused by P04d. H-001 and H-002 semantic were `search_degraded` in this run (two
+`search_degraded` log lines; live-provider noise in the parse or embed call). Without them,
+name semantic would be unchanged. Name hybrid is unaffected, because the lexical branch carries
+both rows.
+
+Per-row movement on the OpenAI run (7 rows changed, out of 252):
+
+| row | class | mode | first relevant rank before -> after | direction | attribution |
+|---|---|---|---|---|---|
+| **H-007** | descriptive | semantic, hybrid | **3 -> 1** | better | tiered ordering (the ADR-013 case; the fake row moved the same way) |
+| P-pc_brk_002_location_only_03 | location_only | hybrid | 1 -> unranked | worse | most likely the change; live parse variance not excluded (see below) |
+| P-pc_brk_002_location_only_01 | location_only | hybrid | 1 -> 2 | worse | not isolated: the fake row did not move (2 -> 2); live parse or embedding variance possible |
+| P-pc_brk_001_location_only_05 | location_only | semantic | 11 -> 13 | worse (outside top 10 both times) | consistent with the change (the fake row moved 18 -> 19) |
+| H-001 | name | semantic | 1 -> unranked (degraded) | worse | **provider noise** (`degraded` false -> true) |
+| H-002 | name | semantic | 1 -> unranked (degraded) | worse | **provider noise** (`degraded` false -> true) |
+
+Rows H-008 and H-016, which improved on the fake, were already at rank 1 and rank 2 in the
+OpenAI before run and stay there.
+
+**Location_only hybrid dip.** P-pc_brk_002_location_only_03 ("people living by Hollowmere") is
+the planted `neighbour_cell` variant: its relevant contacts live in a cell next to the
+geocoded place, so their chunks only come back after the `geohash5` widening step (a later
+tier). Tiering now ranks every strict-cell chunk ahead of them, whatever the raw scores. The
+fake shows the same direction (1 -> 2). With OpenAI the contacts drop out of the top 10, and
+location_only hybrid recall goes from 1.0000 to 0.9375. This is the trade-off recorded in
+P04d Open questions #6, which accepted it because P7 forbids tuning for it. The eval report
+does not record the live query parse, so a parse difference cannot be fully excluded for the
+two OpenAI location_only hybrid rows. In the earlier P04c run this row was also unranked, so
+its rank 1 in the P02c run was itself not stable.
+
+### H-007
+
+| provider | mode | P04c run | P02c run (before) | P04d run (after) |
+|---|---|---|---|---|
+| fake | semantic | 3 | 3 | **1** |
+| fake | hybrid | 3 | 3 | **1** |
+| openai | semantic | 1 | 3 | **1** |
+| openai | hybrid | 1 | 3 | **1** |
+
+The P02c regression is closed for both providers. H-007's relevant contact (c_10018) is back at
+rank 1 in both semantic and hybrid mode, and its recall@10 stays at 1.0. This supports the
+P02c hypothesis: newly geo-tagged chunks of other contacts were returned by a looser
+relaxation tier with higher raw scores and outranked the strict-tier match. The hermetic
+replica `test_s04_ac51_h007_strict_tier_outranks_looser_hits` pins this ordering.
+
+### Gate verdicts
+
+| provider | before | after | rules |
+|---|---|---|---|
+| fake | PASS | **PASS** (exit 0) | 12 of 12 |
+| openai | PASS | **PASS** (exit 0) | 12 of 12 |
+
+After values of the gated rules (hybrid vs lexical):
+
+| class | metric | rule | fake hybrid | openai hybrid | lexical (both) | result (both) |
+|---|---|---|---|---|---|---|
+| name | recall@10 / MRR / nDCG@10 | hybrid >= lexical | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 1.0000 | PASS |
+| typo | recall@10 / MRR / nDCG@10 | hybrid >= lexical | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 1.0000 | PASS |
+| location_only | recall@10 / MRR / nDCG@10 | hybrid > lexical | 1.0000 / 0.5750 / 0.6854 | 0.9375 / 0.5562 / 0.6464 | 0.0000 | PASS |
+| descriptive | recall@10 / MRR / nDCG@10 | hybrid > lexical | 1.0000 / 0.9773 / 0.9832 | 1.0000 / 0.9773 / 0.9832 | 0.0000 | PASS |
+
+### Safety checks (violations / checks)
+
+| check | fake before | fake after | openai before | openai after |
+|---|---|---|---|---|
+| access_control | 0 / 1008 | 0 / 1008 | 0 / 1008 | 0 / 1008 |
+| explain | 0 / 204 | 0 / 204 | 0 / 204 | 0 / 204 |
+| adversarial | 0 / 72 | 0 / 72 | 0 / 72 | 0 / 72 |
+
+The OpenAI after run logged 1 `explain_unavailable` warning and 2 `search_degraded` warnings
+(H-001 and H-002 semantic). None of them is a safety violation. They are live-provider noise.
+
+### Possible-new-lead cases (6 planted)
+
+| mode | fake before | fake after | openai before | openai after |
+|---|---|---|---|---|
+| lexical | 0 / 6 | 0 / 6 | 0 / 6 | 0 / 6 |
+| semantic | 6 / 6 | 6 / 6 | 6 / 6 | 6 / 6 |
+| hybrid | 6 / 6 | 6 / 6 | 6 / 6 | 6 / 6 |
+
+No new-lead case changed in either provider.
+
+### Caveats
+
+- Same frozen golden set (72 ranked queries, 6 new-lead cases) over the same synthetic dataset,
+  so this is not a held-out test. H-007 is the case that motivated ADR-013, so its recovery
+  confirms the fix. It is not independent evidence that the fix generalises.
+- This is a single live OpenAI run. It had 2 degraded name-semantic rows and 1
+  `explain_unavailable` warning. The live query parse is not recorded per row, so the two
+  OpenAI location_only hybrid drops cannot be fully separated from parse variance. Run it
+  again before quoting the location_only hybrid OpenAI delta.
+- The trade-off is real on both providers: descriptive gets better (MRR +0.0644 fake, +0.0303
+  OpenAI) and location_only hybrid gets worse (MRR -0.0313 fake, -0.0938 OpenAI, recall
+  1.0 -> 0.9375 OpenAI). The loss concentrates on the `neighbour_cell` planted variant. The
+  gate still passes 12 of 12.
+- `data/eval_report.json` now holds the post-P04d fake numbers. P04d Open questions #7 had
+  proposed keeping it at the pre-change run until a separate approved refresh. This run
+  overwrote it as the workflow step directed, and the pre-change copy is kept in scratch
+  (`fake_before_tiered.json`).

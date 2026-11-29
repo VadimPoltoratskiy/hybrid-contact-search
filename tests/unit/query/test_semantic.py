@@ -1,4 +1,7 @@
-"""P04a-T5: the semantic branch (AC-4, AC-5, AC-9, S04-AC-6, S04-AC-15..23, S04-AC-35..37)."""
+"""P04a-T5, P04d-T2: the semantic branch.
+
+AC-4, AC-5, AC-9, S04-AC-6, S04-AC-15..23, S04-AC-35..37, S04-AC-50, S04-AC-53 (ADR-013).
+"""
 
 import logging
 from dataclasses import dataclass
@@ -11,6 +14,7 @@ from contact_search.adapters.fake_models import Delay, HashingEmbedder, Heuristi
 from contact_search.adapters.gazetteer import Gazetteer
 from contact_search.domain import geohash
 from contact_search.domain.models import (
+    ContactLink,
     GeoCircle,
     LocationFilter,
     SecurityScope,
@@ -382,3 +386,172 @@ async def test_s04_ac44_parse_called_with_normalised_query_and_today() -> None:
     other_day = build_harness(today=date(2026, 7, 15))
     await other_day.search.search(scn.LEAD_A, POOL_QUERY)
     assert other_day.chat.parse_calls == [(POOL_QUERY, date(2026, 7, 15))]
+
+
+# ---------------------------------------------------------- tiered union: S04-AC-50, S04-AC-53
+
+
+def _vh(chunk_id: str, score: float, contact_id: str | None = None) -> VectorHit:
+    links = (
+        ()
+        if contact_id is None
+        else (ContactLink(contact_id=contact_id, confidence=1.0, method="email"),)
+    )
+    return VectorHit(
+        chunk_id=chunk_id,
+        doc_id=chunk_id.rsplit(":", 1)[0],
+        source="showing_notes",
+        event_date=date(2026, 4, 1),
+        text="synthetic",
+        links=links,
+        score=score,
+    )
+
+
+def _batch(prefix: str, n: int, score: float = 0.5) -> list[VectorHit]:
+    return [_vh(f"showing_notes:{prefix}{i:02d}:0", score) for i in range(n)]
+
+
+def _full_query_call(query: VectorQuery) -> int:
+    """The call index of a ``FULL_QUERY`` vector call, read from the query shape only."""
+    assert query.location is not None
+    if query.timeframe is not None:
+        return 0
+    if query.location.field == "geohash6":
+        return 1
+    return 2 if query.features else 3
+
+
+async def test_s04_ac50_hits_tagged_by_call_order() -> None:
+    def script(scope: SecurityScope, query: VectorQuery) -> list[VectorHit]:
+        call = _full_query_call(query)
+        return [_vh(f"showing_notes:t{call}:0", 0.1 + 0.2 * call)]
+
+    parts = make_branch(store_kwargs={"vector_script": script})
+    outcome = await _run(parts, FULL_QUERY)
+    assert isinstance(outcome, SemanticOutcome)
+    assert outcome.relaxations == ("drop_timeframe", "widen_geohash5", "drop_features")
+    assert [h.tier for h in outcome.hits] == [0, 1, 2, 3]
+    assert [h.chunk_id for h in outcome.hits] == [f"showing_notes:t{i}:0" for i in range(4)]
+    assert [h.score for h in outcome.hits] == [0.1 + 0.2 * i for i in range(4)]
+
+
+async def test_s04_ac50_union_not_last_call() -> None:
+    strict = "listing_descriptions:S:0"
+
+    def script(scope: SecurityScope, query: VectorQuery) -> list[VectorHit]:
+        assert query.location is not None
+        if query.location.field == "geohash6":
+            return [_vh(strict, 0.76, scn.PRIYA)]
+        if query.features:
+            return [_vh("showing_notes:one:0", 0.90, scn.DANA)]
+        return [_vh("showing_notes:two:0", 0.95, scn.LEE)]
+
+    parts = make_branch(store_kwargs={"vector_script": script})
+    outcome = await _run(parts, POOL_QUERY)
+    assert isinstance(outcome, SemanticOutcome)
+    assert outcome.relaxations == ("widen_geohash5", "drop_features")
+    by_id = {h.chunk_id: h for h in outcome.hits}
+    assert by_id[strict].tier == 0
+    assert by_id[strict].score == 0.76
+    assert outcome.hits[0].chunk_id == strict
+    assert outcome.grouping.contacts[scn.PRIYA].best_tier == 0
+    assert set(outcome.grouping.contacts) == {scn.PRIYA, scn.DANA, scn.LEE}
+
+
+async def test_s04_ac50_union_capped_at_vector_limit() -> None:
+    def script(scope: SecurityScope, query: VectorQuery) -> list[VectorHit]:
+        if query.timeframe is not None:
+            return _batch("t0x", 9, 0.1)
+        return [_vh(f"showing_notes:t1x{i:02d}:0", 0.9 - i * 0.001) for i in range(50)]
+
+    parts = make_branch(store_kwargs={"vector_script": script})
+    outcome = await _run(parts, "notes from last spring")
+    assert isinstance(outcome, SemanticOutcome)
+    assert outcome.relaxations == ("drop_timeframe",)
+    assert len(outcome.hits) == VECTOR_LIMIT == 50
+    assert [h.tier for h in outcome.hits[:9]] == [0] * 9
+    assert {h.chunk_id for h in outcome.hits[:9]} == {h.chunk_id for h in _batch("t0x", 9)}
+    assert [h.chunk_id for h in outcome.hits[9:]] == [
+        f"showing_notes:t1x{i:02d}:0" for i in range(41)
+    ]
+
+
+async def test_s04_ac50_no_relaxation_single_tier() -> None:
+    hits = _synthetic_hits(10)
+    parts = make_branch(store_kwargs={"vector_script": lambda s, q: list(reversed(hits))})
+    outcome = await _run(parts, FULL_QUERY)
+    assert isinstance(outcome, SemanticOutcome)
+    assert outcome.relaxations == ()
+    assert all(h.tier == 0 for h in outcome.hits)
+    untiered = sorted(hits, key=lambda h: (-h.score, h.chunk_id))
+    assert [h.hit for h in outcome.hits] == untiered
+
+
+async def test_s04_ac53_threshold_counts_latest_call_not_union() -> None:
+    def script(scope: SecurityScope, query: VectorQuery) -> list[VectorHit]:
+        call = _full_query_call(query)
+        return _batch(f"c{call}x", 6 if call == 0 else 5)
+
+    parts = make_branch(store_kwargs={"vector_script": script})
+    outcome = await _run(parts, FULL_QUERY)
+    assert isinstance(outcome, SemanticOutcome)
+    assert outcome.relaxations == ("drop_timeframe", "widen_geohash5", "drop_features")
+    calls = parts.store.calls_to("vector_search")
+    assert len(calls) == outcome.vector_calls == 4
+    assert outcome.embed_calls == 1
+    assert len(parts.embedder.calls) == 1
+    assert len({c.arg.vector for c in calls}) == 1
+    assert len(outcome.hits) == 6 + 3 * 5
+
+
+async def test_s04_ac53_stops_when_latest_call_meets_threshold() -> None:
+    def script(scope: SecurityScope, query: VectorQuery) -> list[VectorHit]:
+        return _batch("a", 3) if query.timeframe is not None else _batch("b", 10)
+
+    parts = make_branch(store_kwargs={"vector_script": script})
+    outcome = await _run(parts, FULL_QUERY)
+    assert isinstance(outcome, SemanticOutcome)
+    assert outcome.relaxations == ("drop_timeframe",)
+    assert len(parts.store.calls_to("vector_search")) == outcome.vector_calls == 2
+    assert [h.tier for h in outcome.hits] == [0] * 3 + [1] * 10
+
+
+async def test_s04_ac53_scope_and_zip_unchanged_with_tiers() -> None:
+    raw = {
+        "location_text": "78734",
+        "property": {"features": ["garage"]},
+        "timeframe": {"from": "2026-03-01", "to": "2026-05-31"},
+    }
+
+    def script(scope: SecurityScope, query: VectorQuery) -> list[VectorHit]:
+        call = 0 if query.timeframe is not None else 1 if query.features else 2
+        return [_vh(f"showing_notes:z{call}:0", 0.9 - 0.1 * call)]
+
+    parts = make_branch(
+        parse_script={"condo with a garage in 78734": raw},
+        store_kwargs={"vector_script": script},
+    )
+    outcome = await _run(parts, "condo with a garage in 78734")
+    assert isinstance(outcome, SemanticOutcome)
+    assert outcome.relaxations == ("drop_timeframe", "drop_features")
+    calls = parts.store.calls_to("vector_search")
+    assert len(calls) == 3
+    assert all(c.scope == SCOPE for c in calls)
+    assert all(c.arg.location == LocationFilter(field="zip", values=("78734",)) for c in calls)
+    assert all((c.arg.num_candidates, c.arg.limit) == (NUM_CANDIDATES, VECTOR_LIMIT) for c in calls)
+    assert [h.tier for h in outcome.hits] == [0, 1, 2]
+
+
+async def test_s04_ac53_later_call_error_still_degrades() -> None:
+    def script(scope: SecurityScope, query: VectorQuery) -> list[VectorHit]:
+        if query.features == ():
+            raise StoreError("vector")
+        return _batch("e", 2)
+
+    parts = make_branch(store_kwargs={"vector_script": script})
+    outcome = await _run(parts, POOL_QUERY)
+    assert isinstance(outcome, Degraded)
+    assert (outcome.cause, outcome.stage) == ("error", "vector")
+    assert len(parts.store.calls_to("vector_search")) == 3
+    assert parts.store.calls_to("hydrate_contacts") == []

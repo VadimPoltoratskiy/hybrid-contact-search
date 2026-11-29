@@ -6,6 +6,12 @@ so the service can start the lexical retriever while ``retrieve`` embeds once, r
 vector retrieval with relaxation (the same vector every time), groups chunks and hydrates the
 semantic contacts under the scope (D6).
 
+Relaxation keeps a tiered union (S04-AC-50, S04-Q24, ADR-013): every call's hits are tagged
+with the call's tier (``len(relaxations)`` when the call is made), and the retrieved chunks are
+``tiered_union`` of all calls, capped at ``VECTOR_LIMIT``. The stop test still reads the latest
+call's hits only, so the steps, the call count and the single query vector are unchanged
+(S04-AC-53).
+
 Failures: a model or embedder failure, a bad vector or any vector-store error returns
 ``Degraded``; a hydration ``StoreError`` propagates (503). Both bounds (``parse_timeout_ms`` on
 the parse call, ``search_timeout_ms`` on the whole branch) give ``Degraded(cause="timeout")``.
@@ -26,7 +32,7 @@ from contact_search.domain.filters import (
     validate_parsed_query,
     validate_query_vector,
 )
-from contact_search.domain.fusion import Grouping, group_chunks
+from contact_search.domain.fusion import Grouping, TieredHit, group_chunks, tiered_union
 from contact_search.domain.models import (
     ContactRef,
     GeoCircle,
@@ -34,7 +40,6 @@ from contact_search.domain.models import (
     LexicalQuery,
     ParsedQuery,
     SecurityScope,
-    VectorHit,
     VectorQuery,
 )
 from contact_search.domain.relaxation import RELAXATION_THRESHOLD, apply_step, plan_steps
@@ -77,7 +82,7 @@ class SemanticOutcome:
     location_plan: LocationPlan | None
     lexical_spec: LexicalQuery | None
     vector_spec: VectorQuery
-    hits: tuple[VectorHit, ...]
+    hits: tuple[TieredHit, ...]  # the tiered union of every call (S04-AC-50)
     relaxations: tuple[RelaxationStep, ...]
     grouping: Grouping
     hydrated: tuple[ContactRef, ...]
@@ -220,23 +225,27 @@ class SemanticBranch:
                     limit=VECTOR_LIMIT,
                 )
                 relaxations: list[RelaxationStep] = []
+                tagged: list[TieredHit] = []
                 try:
                     vector_calls += 1
                     hits = await self._store.vector_search(scope, spec)
+                    tagged.extend(TieredHit(tier=len(relaxations), hit=h) for h in hits)
                     for step in plan_steps(spec, plan.location):
-                        if len(hits) >= RELAXATION_THRESHOLD:
+                        if len(hits) >= RELAXATION_THRESHOLD:  # the latest call, never the union
                             break
                         spec = apply_step(spec, step, plan.location)
                         relaxations.append(step)
                         vector_calls += 1
                         hits = await self._store.vector_search(scope, spec)
+                        tagged.extend(TieredHit(tier=len(relaxations), hit=h) for h in hits)
                 except TimeoutError:
                     raise
                 except Exception:  # StoreError, an index not queryable, any driver failure
                     return self._degrade("error", "vector", search_id, plan)
 
+                union = tiered_union(tagged, limit=VECTOR_LIMIT)
                 stage = "hydrate"
-                grouping = group_chunks(hits, link_min=self._link_min)
+                grouping = group_chunks(union, link_min=self._link_min)
                 ids = sorted(grouping.contacts)
                 refs = await self._store.hydrate_contacts(scope, ids) if ids else []
         except TimeoutError:
@@ -251,7 +260,7 @@ class SemanticBranch:
             location_plan=plan.location,
             lexical_spec=plan.lexical,
             vector_spec=spec,
-            hits=tuple(hits),
+            hits=union,
             relaxations=tuple(relaxations),
             grouping=grouping,
             hydrated=tuple(hydrated[cid] for cid in sorted(hydrated)),

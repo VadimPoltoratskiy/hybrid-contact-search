@@ -1,9 +1,12 @@
-"""P04a-T3, P04c-T1: grouping, RRF, evidence, leads and lexical fusion modes.
+"""P04a-T3, P04c-T1, P04d-T1: grouping, RRF, evidence, leads, lexical fusion modes, tiers.
 
-D5, ADR-003 (and its 2026-11-29 amendment), AC-6, S04-AC-24..S04-AC-28, S04-AC-47..S04-AC-49.
+D5, ADR-003 (and its 2026-11-29 amendment), ADR-013, AC-6, S04-AC-24..S04-AC-28,
+S04-AC-47..S04-AC-49, S04-AC-50..S04-AC-52.
 """
 
+import dataclasses
 import inspect
+import random
 import typing
 from datetime import date
 
@@ -14,6 +17,7 @@ from contact_search.domain.fusion import (
     LEAD_CAP,
     RESULT_CAP,
     LexicalFusion,
+    TieredHit,
     choose_lexical_fusion,
     group_chunks,
     has_content_beyond_place,
@@ -22,6 +26,7 @@ from contact_search.domain.fusion import (
     possible_new_leads,
     rrf,
     semantic_ranking,
+    tiered_union,
     top_evidence,
 )
 from contact_search.domain.models import (
@@ -39,7 +44,11 @@ from contact_search.domain.models import (
 LINK_MIN = 0.9
 
 
-def _hit(chunk_id: str, score: float, *links: tuple[str, float]) -> VectorHit:
+def _hit(chunk_id: str, score: float, *links: tuple[str, float], tier: int = 0) -> TieredHit:
+    return TieredHit(tier=tier, hit=_vhit(chunk_id, score, *links))
+
+
+def _vhit(chunk_id: str, score: float, *links: tuple[str, float]) -> VectorHit:
     return VectorHit(
         chunk_id=chunk_id,
         doc_id=chunk_id.rsplit(":", 1)[0],
@@ -274,3 +283,196 @@ def test_s04_ac49_choice_reads_parse_and_clauses_only() -> None:
     hints = typing.get_type_hints(choose_lexical_fusion)
     assert hints["parsed"] is ParsedQuery
     assert hints["lexical"] == LexicalQuery | None
+
+
+# ---------------------------------------------------------------- P04d: tiered relaxation union
+
+
+def _triples(hits: tuple[TieredHit, ...]) -> list[tuple[str, int, float]]:
+    return [(h.chunk_id, h.tier, h.score) for h in hits]
+
+
+def test_s04_ac50_first_tier_and_its_raw_score_kept() -> None:
+    tagged = [
+        _hit("a", 0.50, tier=0),
+        _hit("a", 0.90, tier=1),
+        _hit("b", 0.70, tier=1),
+        _hit("b", 0.95, tier=2),
+        _hit("c", 0.99, tier=2),
+    ]
+    union = tiered_union(tagged, limit=50)
+    assert _triples(union) == [("a", 0, 0.50), ("b", 1, 0.70), ("c", 2, 0.99)]
+    # The kept element is the tier's own hit: its raw score, no arithmetic.
+    assert union[0].hit is tagged[0].hit
+    assert union[1].hit is tagged[2].hit
+    assert union[2].hit is tagged[4].hit
+    assert [h.score for h in union] == [tagged[0].hit.score, tagged[2].hit.score, 0.99]
+
+
+def test_s04_ac50_order_tier_score_chunk_id() -> None:
+    tagged = [
+        _hit("t1:hi", 0.99, tier=1),
+        _hit("t0:z", 0.40, tier=0),
+        _hit("t0:a", 0.40, tier=0),
+        _hit("t0:hi", 0.60, tier=0),
+        _hit("t1:lo", 0.10, tier=1),
+    ]
+    union = tiered_union(tagged, limit=50)
+    assert [h.chunk_id for h in union] == ["t0:hi", "t0:a", "t0:z", "t1:hi", "t1:lo"]
+
+
+def test_s04_ac50_tier0_chunk_absent_from_later_calls_stays() -> None:
+    tagged = [_hit("only0", 0.30, tier=0), _hit("x", 0.90, tier=1), _hit("y", 0.95, tier=2)]
+    union = tiered_union(tagged, limit=50)
+    assert _triples(union)[0] == ("only0", 0, 0.30)
+    assert {h.chunk_id for h in union} == {"only0", "x", "y"}
+
+
+def test_s04_ac50_cap_keeps_stricter_tiers_first() -> None:
+    tier0 = [_hit(f"t0:{i}", 0.1, tier=0) for i in range(9)]
+    tier1 = [_hit(f"t1:{i:02d}", round(0.9 - i * 0.01, 2), tier=1) for i in range(50)]
+    union = tiered_union(tier0 + tier1, limit=50)
+    assert len(union) == 50
+    assert [h.chunk_id for h in union[:9]] == [f"t0:{i}" for i in range(9)]
+    assert all(h.tier == 0 for h in union[:9])
+    assert [h.chunk_id for h in union[9:]] == [f"t1:{i:02d}" for i in range(41)]
+    assert union[-1].score == 0.5
+
+
+def test_s04_ac50_input_order_independent() -> None:
+    tagged = [
+        _hit("a", 0.5, tier=0),
+        _hit("a", 0.9, tier=1),
+        _hit("b", 0.7, tier=1),
+        _hit("b", 0.8, tier=1),  # a duplicate inside one tier keeps the higher score
+        _hit("b", 0.95, tier=2),
+        _hit("c", 0.99, tier=2),
+        _hit("d", 0.99, tier=2),
+        _hit("e", 0.10, tier=0),
+    ]
+    expected = tiered_union(tagged, limit=50)
+    shuffled = list(tagged)
+    random.Random(7).shuffle(shuffled)
+    assert tiered_union(list(reversed(tagged)), limit=50) == expected
+    assert tiered_union(shuffled, limit=50) == expected
+    assert ("b", 1, 0.8) in _triples(expected)
+
+
+def _h007_tagged(*, tiered: bool) -> list[TieredHit]:
+    strict = ("listing_descriptions:L-1104:0", 0.7635, "c_10018")
+    rows = [
+        (*strict, 0),
+        (*strict, 1),
+        (*strict, 2),
+        ("listing_descriptions:L-1029:0", 0.7629, "c_10044", 1),
+        ("showing_notes:84410:0", 0.7737, "c_10058", 2),
+        ("showing_notes:84015:0", 0.7636, "c_10120", 2),
+    ]
+    return [
+        _hit(chunk_id, score, (contact, 1.0), tier=tier if tiered else 0)
+        for chunk_id, score, contact, tier in rows
+    ]
+
+
+def test_s04_ac51_h007_strict_tier_outranks_higher_scores() -> None:
+    contacts = {"c_10018", "c_10044", "c_10058", "c_10120"}
+    tiered = group_chunks(tiered_union(_h007_tagged(tiered=True), limit=50), link_min=LINK_MIN)
+    assert semantic_ranking(tiered, contacts) == ["c_10018", "c_10044", "c_10058", "c_10120"]
+    assert tiered.contacts["c_10018"].best_tier == 0
+    untiered = group_chunks(tiered_union(_h007_tagged(tiered=False), limit=50), link_min=LINK_MIN)
+    assert semantic_ranking(untiered, contacts) == ["c_10058", "c_10120", "c_10018", "c_10044"]
+
+
+def test_s04_ac51_best_pair_is_lowest_tier_not_max_score() -> None:
+    grouping = group_chunks(
+        [
+            _hit("x:0", 0.50, ("X", 1.0), tier=0),
+            _hit("x:2", 0.99, ("X", 1.0), tier=2),
+            _hit("y:0", 0.60, ("Y", 1.0), tier=0),
+            _hit("z:1", 0.98, ("Z", 1.0), tier=1),
+        ],
+        link_min=LINK_MIN,
+    )
+    x = grouping.contacts["X"]
+    assert (x.best_tier, x.best_score) == (0, 0.50)
+    assert [h.chunk_id for h in x.chunks] == ["x:0", "x:2"]
+    assert semantic_ranking(grouping, {"X", "Y", "Z"}) == ["Y", "X", "Z"]
+
+
+def test_s04_ac51_same_tier_by_score_then_contact_id() -> None:
+    grouping = group_chunks(
+        [
+            _hit("b:1", 0.7, ("B", 1.0), tier=1),
+            _hit("a:1", 0.7, ("A", 1.0), tier=1),
+            _hit("c:1", 0.8, ("C", 1.0), tier=1),
+        ],
+        link_min=LINK_MIN,
+    )
+    assert semantic_ranking(grouping, {"A", "B", "C"}) == ["C", "A", "B"]
+
+
+def test_s04_ac51_weak_link_tier_never_counts() -> None:
+    grouping = group_chunks(
+        [
+            _hit("w:0", 0.95, ("W", 0.85), tier=0),
+            _hit("w:2", 0.60, ("W", 1.0), tier=2),
+        ],
+        link_min=LINK_MIN,
+    )
+    assert grouping.contacts["W"].best_tier == 2
+    assert grouping.contacts["W"].best_score == 0.60
+    assert [h.chunk_id for h in grouping.lead_candidates] == ["w:0"]
+
+
+def test_s04_ac51_group_chunks_keeps_strictest_tier_without_union() -> None:
+    grouping = group_chunks(
+        [_hit("s:1", 0.9, ("A", 1.0), tier=2), _hit("s:1", 0.5, ("A", 1.0), tier=0)],
+        link_min=LINK_MIN,
+    )
+    a = grouping.contacts["A"]
+    assert (a.best_tier, a.best_score, len(a.chunks)) == (0, 0.5, 1)
+
+
+def test_s04_ac52_evidence_tier_first() -> None:
+    grouping = group_chunks(
+        [
+            _hit("p:t2c", 0.7, ("P", 1.0), tier=2),
+            _hit("p:t2a", 0.9, ("P", 1.0), tier=2),
+            _hit("p:t0", 0.5, ("P", 1.0), tier=0),
+            _hit("p:t2b", 0.8, ("P", 1.0), tier=2),
+        ],
+        link_min=LINK_MIN,
+    )
+    evidence = top_evidence(grouping.contacts["P"].chunks)
+    assert [p.chunk_id for p in evidence] == ["p:t0", "p:t2a", "p:t2b"]
+
+
+def test_s04_ac52_leads_tier_first_and_capped() -> None:
+    two = group_chunks(
+        [_hit("u:1", 0.95, tier=1), _hit("w:0", 0.4, ("weak", 0.85), tier=0)],
+        link_min=LINK_MIN,
+    )
+    assert [p.chunk_id for p in possible_new_leads(two)] == ["w:0", "u:1"]
+    seven = group_chunks(
+        [
+            _hit("l2:a", 0.99, tier=2),
+            _hit("l1:a", 0.50, tier=1),
+            _hit("l0:a", 0.10, tier=0),
+            _hit("l1:b", 0.90, tier=1),
+            _hit("l0:b", 0.20, tier=0),
+            _hit("l2:b", 0.98, tier=2),
+            _hit("l1:c", 0.70, tier=1),
+        ],
+        link_min=LINK_MIN,
+    )
+    leads = possible_new_leads(seven)
+    assert len(leads) == LEAD_CAP
+    assert [p.chunk_id for p in leads] == ["l0:b", "l0:a", "l1:b", "l1:c", "l1:a"]
+
+
+def test_s04_ac50_tiered_hit_is_domain_and_frozen() -> None:
+    tiered = _hit("f:1", 0.5, tier=1)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        tiered.tier = 0  # type: ignore[misc]
+    assert TieredHit.__module__ == "contact_search.domain.fusion"
+    assert (tiered.chunk_id, tiered.score) == ("f:1", 0.5)

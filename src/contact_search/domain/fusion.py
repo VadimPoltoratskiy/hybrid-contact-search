@@ -11,6 +11,12 @@ path ``choose_lexical_fusion`` decides how it is fused from the validated parse 
 lexical clauses only (S04-AC-49): ignored when the parse carries content beyond the place
 (S04-AC-47), every member at rank 1 otherwise (S04-AC-48). Everything else is positional
 (S04-AC-24).
+
+Every vector call of the relaxation loop is a tier: tier 0 is the unrelaxed call, tier i the
+call after the i-th applied step (S04-Q24, ADR-013). ``tiered_union`` keeps, per chunk, the
+strictest tier that returned it with that tier's raw score (S04-AC-50). Chunks, contacts,
+evidence and leads are ordered by ``(tier asc, score desc, id asc)`` (S04-AC-51, S04-AC-52).
+The tier and the score are never combined into one number, and scores stay raw.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -33,16 +39,36 @@ EVIDENCE_CAP: Final = 3
 
 
 @dataclass(frozen=True)
+class TieredHit:
+    """A vector hit tagged with the tier of the call that returned it (S04-AC-50).
+
+    ``score`` is the raw vector score of that call; it is never adjusted by the tier.
+    """
+
+    tier: int
+    hit: VectorHit
+
+    @property
+    def chunk_id(self) -> str:
+        return self.hit.chunk_id
+
+    @property
+    def score(self) -> float:
+        return self.hit.score
+
+
+@dataclass(frozen=True)
 class ContactGroup:
     contact_id: str
+    best_tier: int
     best_score: float
-    chunks: tuple[VectorHit, ...]  # qualifying chunks only
+    chunks: tuple[TieredHit, ...]  # qualifying chunks only, in tier order
 
 
 @dataclass(frozen=True)
 class Grouping:
     contacts: Mapping[str, ContactGroup]
-    lead_candidates: tuple[VectorHit, ...]
+    lead_candidates: tuple[TieredHit, ...]
 
 
 @dataclass(frozen=True)
@@ -53,19 +79,43 @@ class FusedEntry:
     semantic_rank: int | None
 
 
-def _by_score_then_chunk(hit: VectorHit) -> tuple[float, str]:
-    return (-hit.score, hit.chunk_id)
+def _tier_order(h: TieredHit) -> tuple[int, float, str]:
+    """``(tier asc, score desc, chunk_id asc)``: the one ordering of tiered chunks (S04-Q24)."""
+    return (h.tier, -h.score, h.chunk_id)
 
 
-def group_chunks(hits: Sequence[VectorHit], *, link_min: float) -> Grouping:
+def tiered_union(tagged: Sequence[TieredHit], *, limit: int) -> tuple[TieredHit, ...]:
+    """The union of every relaxation call, capped at ``limit`` (S04-AC-50, ADR-013).
+
+    Each ``chunk_id`` keeps its first element in ``_tier_order``: the lowest tier that returned
+    it, with that tier's raw score (a duplicate within one tier keeps the higher score). The kept
+    elements are sorted by ``_tier_order`` and cut to ``limit`` after ordering, so stricter tiers
+    survive the cap first. The result does not depend on the input order.
+    """
+    kept: dict[str, TieredHit] = {}
+    for h in sorted(tagged, key=_tier_order):
+        kept.setdefault(h.chunk_id, h)
+    return tuple(sorted(kept.values(), key=_tier_order)[:limit])
+
+
+def group_chunks(hits: Sequence[TieredHit], *, link_min: float) -> Grouping:
+    """Group tiered chunks into contacts (D5, S04-AC-25, S04-AC-26, S04-AC-51).
+
+    The input is sorted by ``_tier_order`` and deduplicated by ``chunk_id`` first, so the
+    strictest tier wins even without ``tiered_union``. Only links at or above ``link_min`` count;
+    a chunk with none is a lead candidate. A contact's ``(best_tier, best_score)`` is the pair of
+    its first qualifying chunk in ``_tier_order``, not its maximum score.
+    """
     seen: set[str] = set()
-    per_contact: dict[str, list[VectorHit]] = {}
-    leads: list[VectorHit] = []
-    for hit in hits:
+    per_contact: dict[str, list[TieredHit]] = {}
+    leads: list[TieredHit] = []
+    for hit in sorted(hits, key=_tier_order):
         if hit.chunk_id in seen:
             continue
         seen.add(hit.chunk_id)
-        qualifying = sorted({link.contact_id for link in hit.links if link.confidence >= link_min})
+        qualifying = sorted(
+            {link.contact_id for link in hit.hit.links if link.confidence >= link_min}
+        )
         if not qualifying:
             leads.append(hit)
             continue
@@ -74,21 +124,24 @@ def group_chunks(hits: Sequence[VectorHit], *, link_min: float) -> Grouping:
     contacts = {
         cid: ContactGroup(
             contact_id=cid,
-            best_score=max(h.score for h in chunks),
-            chunks=tuple(sorted(chunks, key=_by_score_then_chunk)),
+            best_tier=chunks[0].tier,
+            best_score=chunks[0].score,
+            chunks=tuple(chunks),
         )
         for cid, chunks in sorted(per_contact.items())
     }
-    return Grouping(
-        contacts=contacts, lead_candidates=tuple(sorted(leads, key=_by_score_then_chunk))
-    )
+    return Grouping(contacts=contacts, lead_candidates=tuple(leads))
 
 
 def semantic_ranking(grouping: Grouping, hydrated_ids: Iterable[str]) -> list[str]:
-    """Hydrated contacts only (S04-AC-6), by best score desc, then ``contact_id`` asc."""
+    """Hydrated contacts only (S04-AC-6), by best ``(tier, score)`` pair (S04-AC-51, ADR-013).
+
+    The key is ``(best_tier asc, best_score desc, contact_id asc)``.
+    """
     hydrated = set(hydrated_ids)
     groups = [g for cid, g in grouping.contacts.items() if cid in hydrated]
-    return [g.contact_id for g in sorted(groups, key=lambda g: (-g.best_score, g.contact_id))]
+    ordered = sorted(groups, key=lambda g: (g.best_tier, -g.best_score, g.contact_id))
+    return [g.contact_id for g in ordered]
 
 
 def lexical_ranking(hits: Sequence[LexicalHit]) -> list[str]:
@@ -176,22 +229,23 @@ def rrf(
     return entries[:limit]
 
 
-def _passage(hit: VectorHit) -> EvidencePassage:
+def _passage(tiered: TieredHit) -> EvidencePassage:
+    hit = tiered.hit
     return EvidencePassage(
         chunk_id=hit.chunk_id, text=hit.text, source=hit.source, event_date=hit.event_date
     )
 
 
-def top_evidence(chunks: Sequence[VectorHit]) -> tuple[EvidencePassage, ...]:
-    """At most 3, by score desc, then ``chunk_id`` asc (S04-AC-27)."""
-    return tuple(_passage(h) for h in sorted(chunks, key=_by_score_then_chunk)[:EVIDENCE_CAP])
+def top_evidence(chunks: Sequence[TieredHit]) -> tuple[EvidencePassage, ...]:
+    """At most 3, in ``_tier_order`` (S04-AC-27, S04-AC-52, ADR-013)."""
+    return tuple(_passage(h) for h in sorted(chunks, key=_tier_order)[:EVIDENCE_CAP])
 
 
 def possible_new_leads(grouping: Grouping) -> tuple[EvidencePassage, ...]:
-    """Chunks with no qualifying link, by score desc, then ``chunk_id`` asc, at most 5.
+    """Chunks with no qualifying link, in ``_tier_order``, at most 5 (S04-AC-26, S04-AC-52).
 
     The chunks of a contact that did not hydrate had a qualifying link, so they are never here
     (S04-AC-6), and a lead names no contact (S04-Q8).
     """
-    ordered = sorted(grouping.lead_candidates, key=_by_score_then_chunk)
+    ordered = sorted(grouping.lead_candidates, key=_tier_order)
     return tuple(_passage(h) for h in ordered[:LEAD_CAP])

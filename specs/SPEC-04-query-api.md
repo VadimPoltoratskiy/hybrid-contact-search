@@ -2,7 +2,7 @@
 Status: approved
 Area: query-api
 Phases: P04a (hermetic: router, filter validation, scope, fusion, relaxation, query service, API), P04b (Mongo search store, pipelines, search log, `hcs serve` wiring, integration tests)
-Owns: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-7, AC-8, AC-9, AC-13, S04-AC-1..S04-AC-49   Depends on: SPEC-01 (`users.json` token registry, gazetteer, controlled vocabulary inputs, planted cases), SPEC-02 (chunk content: `links`, `contact_ids`, link confidence values, non-empty `agent_ids` per D8, `event_date` as a date), SPEC-03 (`contacts` and `contact_chunks` documents, `contacts_search` and `contact_chunks_vec` definitions, `search_log` collection with unique `search_id`, the search-visibility wait), SPEC-06 (S06-AC-1, S06-AC-2: page content and its CSP / `nosniff` headers, served through this spec's static mount), P00 foundation (email/phone normalisation, geohash encode and neighbours, vocabulary, fake models, ports), ADR-002, ADR-003, ADR-007, ADR-009, ADR-011, ADR-012
+Owns: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-7, AC-8, AC-9, AC-13, S04-AC-1..S04-AC-53   Depends on: SPEC-01 (`users.json` token registry, gazetteer, controlled vocabulary inputs, planted cases), SPEC-02 (chunk content: `links`, `contact_ids`, link confidence values, non-empty `agent_ids` per D8, `event_date` as a date), SPEC-03 (`contacts` and `contact_chunks` documents, `contacts_search` and `contact_chunks_vec` definitions, `search_log` collection with unique `search_id`, the search-visibility wait), SPEC-06 (S06-AC-1, S06-AC-2: page content and its CSP / `nosniff` headers, served through this spec's static mount), P00 foundation (email/phone normalisation, geohash encode and neighbours, vocabulary, fake models, ports), ADR-002, ADR-003, ADR-007, ADR-009, ADR-011, ADR-012, ADR-013
 
 ## Context
 
@@ -40,9 +40,9 @@ Principles that bind this area and how they are proved:
 | P2 scope from the server only | The scope comes from the bearer token's auth context. It is required on every store operation and applied inside both search stages, to hydration, to the explain re-fetch and to search-record ownership. | AC-3, S04-AC-1..S04-AC-7, S04-AC-30, S04-AC-31; rule SEC-P2 |
 | P3 LLM output is untrusted | Parse output is validated per field against 3.5, and each drop is logged. Location is re-geocoded on the server. Explanation citations are checked against the passages that were sent. | AC-4, S04-AC-14..S04-AC-21, S04-AC-32; rule SEC-P3 |
 | P4 idempotent ingestion | None: this area reads only. | n/a |
-| P5 cheapest step | The router runs first. A search makes at most one parse call (none on a cache hit) and at most one embedding call, and never generates text. Relaxation reuses the query vector. | AC-1, S04-AC-12, S04-AC-13, S04-AC-22 |
-| P6 evidence over assertion | Each semantic contact carries 1-3 passages with source and date. A low-confidence link is never the only reason a contact appears. | AC-7, S04-AC-25..S04-AC-27 |
-| P7 no invented metrics | No metric is computed here. Eval modes reuse this pipeline unchanged (S04-AC-46). The fakes carry no tuning to the golden set. The fusion set-semantics rule reads validated parse fields only, never golden-set labels or classes (S04-Q23). | S04-AC-45, S04-AC-46, S04-AC-47..S04-AC-49 |
+| P5 cheapest step | The router runs first. A search makes at most one parse call (none on a cache hit) and at most one embedding call, and never generates text. Relaxation reuses the query vector and adds no vector call beyond one per applied step (S04-AC-53). | AC-1, S04-AC-12, S04-AC-13, S04-AC-22, S04-AC-53 |
+| P6 evidence over assertion | Each semantic contact carries 1-3 passages with source and date. A low-confidence link is never the only reason a contact appears. Evidence that satisfied more of the query's filters is shown first (S04-AC-52). | AC-7, S04-AC-25..S04-AC-27, S04-AC-52 |
+| P7 no invented metrics | No metric is computed here. Eval modes reuse this pipeline unchanged (S04-AC-46). The fakes carry no tuning to the golden set. The fusion set-semantics rule reads validated parse fields only, never golden-set labels or classes (S04-Q23). The relaxation tier of a chunk comes only from the order of the vector calls (S04-Q24). | S04-AC-45, S04-AC-46, S04-AC-47..S04-AC-49, S04-AC-50 |
 
 ## Goals / Non-goals
 
@@ -143,13 +143,13 @@ Spec-local criteria:
 | S04-AC-20 | When the validated `location_text` geocodes only to a zip or a city, the system shall pre-filter vector retrieval on equality of `zip` or `city` with the gazetteer's canonical value, add equality on the same field to the lexical filter clause, and add no geohash filter. |
 | S04-AC-21 | If the validated `location_text` does not geocode, or the geocoder raises an error, then the system shall drop the location, log the drop with reason `not_geocodable`, and apply no location filter to either retriever. |
 | **Relaxation (DESIGN B4)** | |
-| S04-AC-22 | When filtered vector retrieval returns fewer than 10 chunks (the fixed relaxation threshold, S04-Q1), the system shall relax in this fixed order: drop the timeframe, then widen the fine-location filter from `geohash6` to the 9 cells made of the point's `geohash5` cell and its 8 neighbours, then drop the features. It shall skip any step whose filter is absent, re-run vector retrieval after each applied step with the same query vector, stop at the first step that returns at least 10 chunks, and list each applied step in `relaxations` in order. |
+| S04-AC-22 | When filtered vector retrieval returns fewer than 10 chunks (the fixed relaxation threshold, S04-Q1), the system shall relax in this fixed order: drop the timeframe, then widen the fine-location filter from `geohash6` to the 9 cells made of the point's `geohash5` cell and its 8 neighbours, then drop the features. It shall skip any step whose filter is absent, re-run vector retrieval after each applied step with the same query vector, stop at the first step that returns at least 10 chunks, and list each applied step in `relaxations` in order. The retrieved chunks are the tiered union of every call made, as S04-AC-50 states (S04-Q24). |
 | S04-AC-23 | The system shall keep the security scope, and any zip or city location filter, unchanged in every relaxation step, and shall not apply relaxation to the lexical retriever. |
 | **Grouping, fusion and evidence** | |
-| S04-AC-24 | The system shall rank the semantic list by each contact's best chunk vector score (ties by `contact_id` ascending) and the lexical list by search score (ties by `contact_id` ascending). It shall score each contact as the sum over the lists it appears in of 1 / (`HCS_RRF_K` + rank), with 1-based ranks. Results shall be ordered by that score descending, ties by `contact_id` ascending. Each result shall report `lexical_rank` and `semantic_rank` only for the lists it appears in. The lexical term of the score is replaced as S04-AC-47 and S04-AC-48 state for a place-only lexical list. |
+| S04-AC-24 | The system shall rank the semantic list by each contact's best chunk vector score (ties by `contact_id` ascending) and the lexical list by search score (ties by `contact_id` ascending). It shall score each contact as the sum over the lists it appears in of 1 / (`HCS_RRF_K` + rank), with 1-based ranks. Results shall be ordered by that score descending, ties by `contact_id` ascending. Each result shall report `lexical_rank` and `semantic_rank` only for the lists it appears in. The lexical term of the score is replaced as S04-AC-47 and S04-AC-48 state for a place-only lexical list. The semantic list order is the (tier, score) order of S04-AC-51, which equals the best-score order when no relaxation step applied. |
 | S04-AC-25 | The system shall count a retrieved chunk toward a contact only through a link to that contact whose confidence is at least `HCS_LINK_CONFIDENCE_MIN`. A contact reached only through weaker links shall get no `semantic_rank` and no evidence, and shall appear only if the lexical list contains it. |
-| S04-AC-26 | When a retrieved in-scope chunk has no link at or above `HCS_LINK_CONFIDENCE_MIN`, the system shall return it under `possible_new_leads` (ordered by vector score, ties by `chunk_id`), never under a contact, and without revealing any weakly linked contact (S04-Q8). |
-| S04-AC-27 | The system shall attach to each semantically matched contact its qualifying chunks with the highest vector scores, at most 3 (ties by `chunk_id` ascending). Each shall carry `chunk_id`, `text`, `source` and `event_date` as a `YYYY-MM-DD` string. Lexical-only results shall carry an empty `evidence` list. |
+| S04-AC-26 | When a retrieved in-scope chunk has no link at or above `HCS_LINK_CONFIDENCE_MIN`, the system shall return it under `possible_new_leads` (ordered by relaxation tier, then vector score, ties by `chunk_id`, S04-AC-52), never under a contact, and without revealing any weakly linked contact (S04-Q8). |
+| S04-AC-27 | The system shall attach to each semantically matched contact its first qualifying chunks in the S04-AC-52 order (relaxation tier ascending, then vector score descending, ties by `chunk_id` ascending), at most 3. Each shall carry `chunk_id`, `text`, `source` and `event_date` as a `YYYY-MM-DD` string. Lexical-only results shall carry an empty `evidence` list. |
 | S04-AC-28 | The system shall return at most 20 `results` and at most 5 `possible_new_leads`. It shall request at most 50 contacts from each lexical retriever and use `numCandidates` 200 with `limit` 50 for each vector retrieval (DESIGN B4, S04-Q2). |
 | S04-AC-29 | The system shall return only the A.5 members in search, explain and events responses, and never `tenant_id`, `agent_ids`, `user_id`, `embedding`, `links`, `contact_ids`, link confidence, `email`, `phone` or a raw store document. |
 | **Explain (AC-8, D6)** | |
@@ -178,6 +178,11 @@ Spec-local criteria:
 | S04-AC-47 | When a hybrid-path lexical retriever runs with no validated name fragment and a fine-location `geoWithin` clause as its only `should` clause (a place-only lexical list, whose hits all carry the same constant score), and the validated parse also carries `property.type`, a non-null `property.beds`, a non-empty `property.features`, `intent` or `timeframe`, the system shall give the lexical list no weight in fusion: each result's score shall be 1 / (`HCS_RRF_K` + semantic rank), only contacts in the semantic list shall be returned, and a returned contact that is also in the lexical list shall still report its positional `lexical_rank`. |
 | S04-AC-48 | When a hybrid-path lexical retriever runs with no validated name fragment and a fine-location `geoWithin` clause as its only `should` clause, and the validated parse carries none of `property.type`, a non-null `property.beds`, a non-empty `property.features`, `intent` or `timeframe`, the system shall give every contact in the lexical list a fusion lexical rank of 1, so its lexical term is 1 / (`HCS_RRF_K` + 1), add the semantic term of S04-AC-24, and order and tie-break the results as S04-AC-24 states. |
 | S04-AC-49 | The system shall choose between S04-AC-47, S04-AC-48 and the positional fusion of S04-AC-24 from the validated parse fields and the built lexical clauses only, never from golden-set labels or query classes; shall apply the positional fusion of S04-AC-24 unchanged to every hybrid search with a validated name fragment, to the lexical baseline path and to every search while the semantic flag is off; and shall report as `lexical_rank` the 1-based positional rank of S04-AC-24 in every case, so that only the fusion score changes. |
+| **Tiered relaxation (S04-Q24, ADR-013)** | |
+| S04-AC-50 | The system shall treat each vector call of a search as a relaxation tier (tier 0 is the unrelaxed call, tier i the call made after the i-th applied step of S04-AC-22) and shall take as the retrieved chunks the union of the hits of every call. Each chunk shall keep the tier and the vector score of the first (lowest-tier) call that returned it, never a score from a later call, and the score shall be the raw vector score, never adjusted or combined with the tier. The union shall be ordered by tier ascending, then vector score descending, then `chunk_id` ascending, and only its first 50 chunks (the vector `limit` of S04-AC-28) shall be kept. |
+| S04-AC-51 | The system shall rank the semantic contact list by each contact's best (tier, score) pair, the pair of its qualifying chunk (S04-AC-25) that comes first in the S04-AC-50 order: a contact whose best pair has a lower tier ranks above one whose best pair has a higher tier, whatever their scores; within the same tier, the higher vector score ranks first; ties by `contact_id` ascending. Fusion (S04-AC-24, S04-AC-47..S04-AC-49) shall consume these semantic ranks unchanged. |
+| S04-AC-52 | The system shall order each semantically matched contact's evidence candidates (S04-AC-27) and the possible new leads (S04-AC-26) by relaxation tier ascending, then vector score descending, then `chunk_id` ascending, before applying the caps of 3 evidence passages and 5 possible new leads. |
+| S04-AC-53 | The system shall keep the relaxation behaviour of S04-AC-22 and S04-AC-23 unchanged by tiering: the threshold test counts the chunks returned by the latest vector call (not the union), the step order and skips, the `relaxations` list, the number of vector calls (1 plus the applied steps), the reuse of one query vector, the security scope and any zip or city filter are those of an untiered search. |
 
 ## Diagrams
 
@@ -204,8 +209,9 @@ flowchart TD
   EM --> VS["Vector retrieval with scope pre-filter"]
   VS -- "store error" --> DEG
   VS --> T{"Fewer than 10 chunks AND a step remains?"}
-  T -- yes --> RS["Apply next relaxation step, record it"] --> VS
-  T -- no --> GR["Group chunks by qualifying links, possible new leads"]
+  T -- yes --> RS["Apply next relaxation step, record it, next call is the next tier"] --> VS
+  T -- no --> UN["Union of all calls: first tier and its score kept, order by tier then score, cap 50"]
+  UN --> GR["Group chunks by qualifying links, contact rank by best tier and score, possible new leads"]
   GR --> HY["Hydrate semantic contacts under scope"]
   LX --> FU["RRF k = HCS_RRF_K at contact level, place-only lexical list as a set, top 3 evidence"]
   HY --> FU
@@ -214,7 +220,8 @@ flowchart TD
   FU --> OUT
 ```
 
-Relaxation steps (S04-AC-22, S04-AC-23). The scope and any zip or city filter never change:
+Relaxation steps (S04-AC-22, S04-AC-23). The scope and any zip or city filter never change. Each
+state's vector call is one tier, numbered in the order the calls are made (S04-AC-50, S04-AC-53):
 
 ```mermaid
 stateDiagram-v2
@@ -341,8 +348,8 @@ Response 200 (A.5):
 | `results[].score` | number | The RRF score. On lexical-only and degraded responses it is computed over the lexical list alone, so the order equals the lexical rank. For a place-only lexical list it follows S04-AC-47 or S04-AC-48. |
 | `results[].lexical_rank` | integer, optional | 1-based positional rank (S04-AC-24), also when S04-AC-47 or S04-AC-48 changes the fusion score (S04-AC-49). Present only if the contact is in the lexical list and is returned. |
 | `results[].semantic_rank` | integer, optional | 1-based. Present only if the contact is in the semantic list. |
-| `results[].evidence` | object[] | 1-3 items for a semantically matched contact, otherwise empty (AC-7, S04-AC-27). |
-| `possible_new_leads` | object[] | At most 5, same item shape as evidence (S04-AC-26). Empty on lexical-only and degraded responses. |
+| `results[].evidence` | object[] | 1-3 items for a semantically matched contact, in tier then score order, otherwise empty (AC-7, S04-AC-27, S04-AC-52). |
+| `possible_new_leads` | object[] | At most 5, same item shape as evidence, in tier then score order (S04-AC-26, S04-AC-52). Empty on lexical-only and degraded responses. |
 | evidence / lead `event_date` | string | `YYYY-MM-DD` (UTC date of the stored date). |
 
 Response by path:
@@ -424,9 +431,38 @@ Drop log record (structured server log, never returned to clients). The reason v
   200 and `limit` 50. The pre-filter is: scope AND location (`geohash6` within 9 cells,
   `geohash5` within 9 cells after widening, or `zip` / `city` equality) AND `features` any-of
   AND `event_date` within [from, to]. Absent fields add no condition.
+- **Tiered relaxation (S04-AC-50..S04-AC-53, ADR-013).** Each vector call made during
+  relaxation is a tier: tier 0 is the unrelaxed call and tier i the call after the i-th applied
+  step, so the tier numbers follow the calls actually made, not the step names. The vector
+  retriever only reports each call's hits with that call's tier; the ordering is an application
+  rule applied with grouping (D5). The retrieved chunks are the union of all calls. A chunk
+  returned by several calls keeps the tier and the raw vector score of the first call that
+  returned it. The union is ordered by tier ascending, then score descending, then `chunk_id`
+  ascending, and capped at 50 (the vector `limit`). The stop condition (the latest call returns
+  at least 10 chunks), the step order, the `relaxations` list, the call count, the single query
+  vector, the scope and any zip or city filter are unchanged. A chunk that satisfied every
+  filter of the query therefore ranks above one that satisfied only loosened filters, even when
+  the looser chunk has a higher raw score. Worked example (H-007 trace, 2026-11-29, OpenAI
+  provider; "owner putting a 5-bed townhouse with a fireplace on the market at Rowan Road", fine
+  location plus `property.features` `["fireplace"]`, no timeframe, so `relaxations` is
+  `["widen_geohash5", "drop_features"]` and there are 3 vector calls; other hits of the last
+  call omitted):
+
+  | Chunk (contact) | Calls that returned it, score | Tier kept | Untiered rank | Tiered rank |
+  |---|---|---|---|---|
+  | `listing_descriptions:L-1104:0` (c_10018) | first in call 0 (also calls 1, 2); 0.7635 | 0 | 3 | 1 |
+  | listing L-1029 (c_10044) | first in call 1; 0.7629 | 1 | below 3 | 2 |
+  | `showing_notes:84410` (c_10058) | first in call 2; 0.7737 | 2 | 1 | 3 |
+  | `showing_notes:84015` (c_10120) | first in call 2; 0.7636 | 2 | 2 | 4 |
+
+  Without tiering, the last call's hits replaced the earlier ones and the two notes that only
+  match the loosened filter (no fireplace) outranked the one chunk that matched every filter.
 - **Grouping (D5).** This runs in the application, not in the store. Qualifying links
   (confidence at or above `HCS_LINK_CONFIDENCE_MIN`) assign chunks to contacts. Chunks with no
-  qualifying link become possible new leads. Contacts are then hydrated under scope (D6).
+  qualifying link become possible new leads. Contacts are then hydrated under scope (D6). The
+  semantic contact list, each contact's evidence and the possible new leads all follow the
+  tiered order: contacts by their best (tier, score) pair (S04-AC-51), passages by tier, then
+  score, then `chunk_id` (S04-AC-52). Fusion then consumes the semantic ranks unchanged.
 - **Fusion (ADR-003).** RRF over the two contact lists, with `k` = `HCS_RRF_K` (default 60).
   Ranks are positional (S04-AC-24), except for a place-only lexical list: the hybrid lexical
   retriever ran with no name fragment and the fine-location `geoWithin` circle as its only
@@ -548,7 +584,8 @@ Response 200:
   `HCS_LINK_CONFIDENCE_MIN` (0.9) and `HCS_QUERY_MAX_LEN` (300).
 - Fixed constants, not settings: relaxation threshold 10 chunks (S04-Q1); result sizes 20
   results, 5 possible new leads, lexical retriever limit 50 (S04-Q2); parse cache bound 1024
-  entries, least-recently-used (S04-Q13); explanation length cap 300 characters (S04-Q16).
+  entries, least-recently-used (S04-Q13); tiered union cap 50 chunks, equal to the vector `limit`
+  (S04-Q24); explanation length cap 300 characters (S04-Q16).
 
 ### Eval-facing modes (consumed by SPEC-05; S04-Q19)
 
@@ -603,6 +640,15 @@ Each in-process result also carries an applied-filter trace, in the shape SPEC-0
 | Filtered vector retrieval returns 0 chunks and all three filters are present | Three steps are applied in order. `relaxations` lists all three, and results may still be empty (S04-AC-22). |
 | Only features present, below threshold | One step, `drop_features`. |
 | Below threshold with a coarse location only | No location step (zip/city is never relaxed). Other steps apply if present (S04-AC-23). |
+| No relaxation step applied (the first call returns 10 or more chunks) | One tier only, so the order equals the plain score order of an untiered search (S04-AC-50, S04-AC-51). |
+| A chunk returned by several relaxation calls | It appears once, with the tier and the raw score of the first call that returned it (S04-AC-50). |
+| A tier-0 chunk that a later, looser call no longer returns (pushed out by the `limit` or the candidate pool) | It stays in the union with tier 0 (S04-AC-50). |
+| The union of the calls holds more than 50 chunks | Ordered by tier, score and `chunk_id`, then cut to the first 50, so chunks from stricter tiers are kept first (S04-AC-50). |
+| Contact A backed only by a tier-2 chunk scoring 0.77, contact B by a tier-0 chunk scoring 0.76 | B gets semantic rank 1 and A rank 2; the scores are not compared across tiers (S04-AC-51). H-007 is this case. |
+| Contact with one tier-0 chunk and three higher-scoring tier-2 chunks | Evidence is the tier-0 chunk first, then the two best tier-2 chunks (S04-AC-52). |
+| A weak-only chunk from tier 0 and an unlinked chunk from tier 1 with a higher score | The tier-0 chunk comes first in `possible_new_leads` (S04-AC-52). |
+| First call returns 6 chunks, the next returns 8 new ones (union 14) | The threshold reads the latest call (8 < 10), so the next step still applies; the call count is unchanged (S04-AC-53). |
+| Vector call of a later tier raises an error | The whole search degrades as S04-AC-36 states; no partial tiered union is returned. |
 | Both retrievers return nothing | 200 with empty `results` and `possible_new_leads`. Relaxations are reported if applied. |
 | Chunk in scope, linked to a contact owned by an agent outside the caller's visibility | Contact does not hydrate. The contact and its chunks are omitted and not shown as new leads (S04-AC-6). |
 | Chunk linked only at confidence 0.85 (below 0.9) | Not evidence for that contact. Returned as a possible new lead (S04-Q8). The contact appears only if it is lexically matched (S04-AC-25, S04-AC-26). |
@@ -686,6 +732,7 @@ review. See Decisions; the item IDs are kept there so existing references stay v
 | S04-Q21 | Out of scope: returning the validated parsed filters for display. Recorded in Non-goals. |
 | S04-Q22 | Out of scope: pagination or "load more" beyond the result cap. Recorded in Non-goals. |
 | S04-Q23 | 2026-11-29 fusion set-semantics (user-requested tuning; see ADR-003 amendment for evidence). A place-only hybrid lexical list (no name fragment, fine-location `geoWithin` as the only `should` clause, constant scores) is a set: with content beyond the place in the validated parse it gets no fusion weight; for a place-only query every member gets fusion lexical rank 1. Name-fragment, baseline and flag-off fusion and the reported `lexical_rank` are unchanged. Gate fields are validated parse fields only. Folded into S04-AC-24, S04-AC-47..S04-AC-49 and Contracts "Fusion". AC-6 wording is unchanged. |
+| S04-Q24 | 2026-11-29 tiered relaxation (user-approved fix; see ADR-013 for evidence). Live OpenAI trace of H-007: the strict call returned only the target chunk (rank 1); after `drop_features`, two showing notes that match only the loosened filter scored higher and pushed it to rank 3, because each relaxation call replaced the previous hits. Now every vector call is a tier, the retrieved set is the union with first-tier retention and the raw score of that call, ordered by tier, score, `chunk_id` and capped at the vector `limit` 50; contacts rank by best (tier, score); evidence and possible new leads follow the same order. Stop condition, step order, `relaxations`, call count, query-vector reuse, scope and zip/city filters, RRF and the set-semantics fusion (S04-AC-47..S04-AC-49) are unchanged, and displayed scores stay raw. Folded into S04-AC-22, S04-AC-24, S04-AC-26, S04-AC-27 and S04-AC-50..S04-AC-53. |
 
 Cross-spec decisions noted here (owned elsewhere, no new criterion in this spec): chunk
 visibility is the source row owner only and linking never widens it (SPEC-02), which S04-AC-6
@@ -755,6 +802,10 @@ the eval gate on recall@10, MRR and nDCG@10 (SPEC-05), which consumes S04-AC-46.
 | S04-AC-47 | DESIGN B5; AC-5, AC-6; ADR-003 Amendment (2026-11-29); S04-Q23 | `test_s04_ac47_*` | hermetic |
 | S04-AC-48 | DESIGN B5; AC-6; ADR-003 Amendment (2026-11-29); S04-Q23 | `test_s04_ac48_*` | hermetic |
 | S04-AC-49 | ADR-003 Amendment (2026-11-29); constitution P1, P7; BLUEPRINT D9; S04-Q23 | `test_s04_ac49_*` | hermetic |
+| S04-AC-50 | DESIGN B4 (relaxation in steps); BLUEPRINT D5; ADR-013; S04-Q24 | `test_s04_ac50_*` | hermetic |
+| S04-AC-51 | DESIGN B4, B5; BLUEPRINT D5; AC-6; ADR-013; S04-Q24 | `test_s04_ac51_*` | hermetic + eval |
+| S04-AC-52 | DESIGN B6; AC-7; constitution P6; ADR-013; S04-Q24 | `test_s04_ac52_*` | hermetic |
+| S04-AC-53 | DESIGN B4; constitution P2, P5; S04-AC-22, S04-AC-23; ADR-013; S04-Q24 | `test_s04_ac53_*` | hermetic |
 
 ## Verification
 
@@ -828,3 +879,7 @@ recipes need `docker compose up -d --wait`, then `hcs synth --seed 42`,
 | S04-AC-47 | `uv run pytest -q -k test_s04_ac47_`: with `HCS_RRF_K=60`, a scripted parse with a fine location, no name fragment and `property.features` `["pool"]`, a lexical fake returning [A, B, C] with equal scores and a vector fake giving semantic [C, D] yield results [C, D] with scores 1/61 and 1/62, C reporting `lexical_rank` 3 and `semantic_rank` 1, and A and B absent; repeating with each of `property.type`, `property.beds` 0, `intent` and `timeframe` alone gives the same result. |
 | S04-AC-48 | `uv run pytest -q -k test_s04_ac48_`: the same fakes with a parse holding only the fine location yield order [C, A, B, D] with scores 2/61, 1/61, 1/61, 1/62, and reported `lexical_rank` 1, 2, 3 for A, B, C. |
 | S04-AC-49 | `uv run pytest -q -k test_s04_ac49_`: the same fakes with a name fragment added yield the positional S04-AC-24 scores (C 1/63 + 1/61, A 1/61, B 1/62, D 1/62); the baseline and flag-off responses are unchanged; a parse whose only content field is dropped by validation follows S04-AC-48; the decision function receives no golden-set row or class (spy or signature check). Eval: `hcs eval --modes lexical,semantic,hybrid --gate` reports name and typo cells unchanged against the previous report. |
+| S04-AC-50 | `uv run pytest -q -k test_s04_ac50_`: a vector fake scripted per call (call 0 returns [X 0.70]; call 1 returns [X 0.75, Y 0.80]; call 2 returns [Z 0.90, Y 0.80]) yields the retrieved order X (tier 0, score 0.70), Y (tier 1, 0.80), Z (tier 2, 0.90): X keeps its call-0 score, Y appears once; with 60 distinct chunks spread over the tiers the union holds exactly 50 and every tier-0 chunk is among them; with a single call the order equals the plain score order. |
+| S04-AC-51 | `uv run pytest -q -k test_s04_ac51_`: contact A linked only to a tier-2 chunk 0.77 and contact B to a tier-0 chunk 0.76 give semantic ranks B 1, A 2, and the RRF scores use those ranks; two contacts with equal best (tier, score) are ordered by `contact_id`. Eval: `hcs eval --modes semantic,hybrid --gate` on both providers, with name and typo cells unchanged against the previous report; on the OpenAI provider row H-007 returns c_10018 at rank 1. |
+| S04-AC-52 | `uv run pytest -q -k test_s04_ac52_`: a contact with a tier-0 chunk 0.60 and tier-2 chunks 0.90, 0.85, 0.80 gets evidence ids in the order tier-0, 0.90, 0.85; a weak-only tier-0 chunk precedes an unlinked tier-1 chunk with a higher score in `possible_new_leads`, and at most 5 leads remain. |
+| S04-AC-53 | `uv run pytest -q -k test_s04_ac53_`: the S04-AC-22 recipes still give the same `relaxations` lists and 4 and 2 vector calls with the same vector, scope and zip filter on every call; a fake whose call 0 returns 6 chunks and call 1 returns 8 new ones still applies the next step (a third call). |

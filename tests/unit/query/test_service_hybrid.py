@@ -1,11 +1,12 @@
-"""P04a-T6, P04c-T2: the hybrid path and its lexical fusion mode.
+"""P04a-T6, P04c-T2, P04d-T3: the hybrid path, its lexical fusion mode and tiered relaxation.
 
-AC-2, AC-7, S04-AC-10, S04-AC-12, S04-AC-25..S04-AC-28, S04-AC-47..S04-AC-49 (ADR-003 amendment).
+AC-2, AC-7, S04-AC-10, S04-AC-12, S04-AC-25..S04-AC-28, S04-AC-47..S04-AC-49 (ADR-003 amendment),
+S04-AC-50..S04-AC-53 (ADR-013).
 """
 
 import re
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -284,3 +285,206 @@ async def test_s04_ac49_choice_spy_receives_parse_and_clauses(
     await off.search.search(scn.LEAD_A, POOL_QUERY)
     await _harness(RuntimeError("parse failed")).search.search(scn.LEAD_A, POOL_QUERY)
     assert calls == []
+
+
+# ---------------------------------------------------------------- P04d: tiered relaxation
+
+SourceKind = Literal["showing_notes", "listing_descriptions"]
+
+
+def _tier_hit(
+    chunk_id: str,
+    contact_id: str | None,
+    score: float,
+    *,
+    confidence: float = 1.0,
+    source: SourceKind = "showing_notes",
+) -> VectorHit:
+    links = (
+        ()
+        if contact_id is None
+        else (ContactLink(contact_id=contact_id, confidence=confidence, method="email"),)
+    )
+    return VectorHit(
+        chunk_id=chunk_id,
+        doc_id=chunk_id.rsplit(":", 1)[0],
+        source=source,
+        event_date=date(2026, 4, 1),
+        text=f"passage {chunk_id}",
+        links=links,
+        score=score,
+    )
+
+
+STRICT_ID = "listing_descriptions:L-1104:0"
+TIER1_ID = "listing_descriptions:L-1029:0"
+LOOSE1_ID = "showing_notes:84410:0"
+LOOSE2_ID = "showing_notes:84015:0"
+STRICT = _tier_hit(STRICT_ID, scn.PRIYA, 0.7635, source="listing_descriptions")
+TIER1 = _tier_hit(TIER1_ID, scn.MARIA, 0.7629, source="listing_descriptions")
+LOOSE1 = _tier_hit(LOOSE1_ID, scn.DANA, 0.7737)
+LOOSE2 = _tier_hit(LOOSE2_ID, scn.LEE, 0.7636)
+H007_RAW: dict[str, Any] = {
+    "location_text": "Lakeview Drive",
+    "property": {"features": ["pool"]},
+    "semantic_text": "pool house",
+}
+H007_ORDER = [scn.PRIYA, scn.MARIA, scn.DANA, scn.LEE]
+
+
+def _h007_script(scope: SecurityScope, query: VectorQuery) -> list[VectorHit]:
+    assert query.location is not None
+    if query.location.field == "geohash6":  # call 0, tier 0
+        return [STRICT]
+    if query.features:  # call 1 (widen_geohash5), tier 1
+        return [STRICT, TIER1]
+    return [LOOSE1, LOOSE2, STRICT, TIER1]  # call 2 (drop_features), tier 2
+
+
+def _h007_harness() -> Any:
+    return build_harness(
+        parse_script={POOL_QUERY: H007_RAW},
+        store_kwargs={"vector_script": _h007_script},
+        rrf_k=60,
+    )
+
+
+async def test_s04_ac51_h007_strict_tier_outranks_looser_hits() -> None:
+    h = _h007_harness()
+    response = await h.search.search(scn.LEAD_A, POOL_QUERY)
+    assert response.relaxations == ("widen_geohash5", "drop_features")
+    assert len(h.store.calls_to("vector_search")) == 3
+    assert len(h.embedder.calls) == 1
+    assert len(h.store.calls_to("lexical_search")) == 1
+    # Untiered (last call only, by score) this was [DANA, LEE, PRIYA, MARIA] (H-007).
+    assert [r.contact_id for r in response.results] == H007_ORDER
+    assert [r.semantic_rank for r in response.results] == [1, 2, 3, 4]
+    # Place-only lexical list plus content: S04-AC-47 "ignored", so only the semantic term.
+    assert [r.score for r in response.results] == [0.0 + 1 / (60 + i) for i in range(1, 5)]
+    assert response.results[0].evidence[0].chunk_id == STRICT_ID
+
+
+PLACE_RAW: dict[str, Any] = {"location_text": "Lakeview Drive", "semantic_text": "a place"}
+PRIYA_CHUNK = _tier_hit(STRICT_ID, D, 0.70, source="listing_descriptions")
+DANA_CHUNK = _tier_hit(LOOSE1_ID, A, 0.90)
+
+
+def _place_script(scope: SecurityScope, query: VectorQuery) -> list[VectorHit]:
+    assert query.location is not None
+    if query.location.field == "geohash6":
+        return [PRIYA_CHUNK]
+    return [DANA_CHUNK, PRIYA_CHUNK]
+
+
+def _place_harness(raw: dict[str, Any]) -> Any:
+    return build_harness(
+        parse_script={POOL_QUERY: raw},
+        store_kwargs={"lexical_script": _lexical_script, "vector_script": _place_script},
+        rrf_k=60,
+    )
+
+
+async def test_s04_ac51_set_fusion_uses_tiered_semantic_ranks() -> None:
+    h = _place_harness(dict(PLACE_RAW))
+    response = await h.search.search(scn.LEAD_A, POOL_QUERY)
+    assert response.relaxations == ("widen_geohash5",)
+    assert len(h.store.calls_to("vector_search")) == 2
+    by_id = {r.contact_id: r for r in response.results}
+    assert by_id[D].semantic_rank == 1
+    assert by_id[A].semantic_rank == 2
+    # Untiered, DANA would be semantic rank 1 and score 1/61 + 1/61.
+    assert [(r.contact_id, r.score) for r in response.results] == [
+        (A, 0.0 + 1 / 61 + 1 / 62),
+        (B, 0.0 + 1 / 61),
+        (C, 0.0 + 1 / 61),
+        (D, 0.0 + 1 / 61),
+    ]
+
+
+async def test_s04_ac51_positional_fusion_uses_tiered_semantic_ranks() -> None:
+    h = _place_harness({**PLACE_RAW, "name_fragment": "Dana"})
+    response = await h.search.search(scn.LEAD_A, POOL_QUERY)
+    (lexical_call,) = h.store.calls_to("lexical_search")
+    assert lexical_call.arg.name_text is not None
+    by_id = {r.contact_id: r for r in response.results}
+    assert (by_id[A].lexical_rank, by_id[A].semantic_rank) == (1, 2)
+    assert by_id[A].score == 0.0 + 1 / 61 + 1 / 62
+    assert by_id[D].semantic_rank == 1
+    assert by_id[D].score == 0.0 + 1 / 61
+
+
+def _evidence_script(scope: SecurityScope, query: VectorQuery) -> list[VectorHit]:
+    assert query.location is not None
+    if query.location.field == "geohash6":  # tier 0
+        return [
+            _tier_hit("showing_notes:p-t0:0", D, 0.50),
+            _tier_hit("showing_notes:w-t0:0", D, 0.40, confidence=0.85),
+        ]
+    if query.features:  # tier 1
+        return []
+    return [  # tier 2
+        _tier_hit("showing_notes:p-t2a:0", D, 0.90),
+        _tier_hit("showing_notes:p-t2b:0", D, 0.80),
+        _tier_hit("showing_notes:p-t2c:0", D, 0.70),
+        _tier_hit("showing_notes:u-t2:0", None, 0.95),
+        _tier_hit("showing_notes:p-t0:0", D, 0.99),
+    ]
+
+
+async def test_s04_ac52_evidence_and_leads_tier_order_in_response() -> None:
+    h = build_harness(
+        parse_script={POOL_QUERY: H007_RAW},
+        store_kwargs={"vector_script": _evidence_script},
+        rrf_k=60,
+    )
+    response = await h.search.search(scn.LEAD_A, POOL_QUERY)
+    assert response.relaxations == ("widen_geohash5", "drop_features")
+    (priya,) = response.results
+    assert priya.contact_id == D
+    evidence = [p.chunk_id for p in priya.evidence]
+    assert evidence == ["showing_notes:p-t0:0", "showing_notes:p-t2a:0", "showing_notes:p-t2b:0"]
+    leads = [p.chunk_id for p in response.possible_new_leads]
+    assert leads == ["showing_notes:w-t0:0", "showing_notes:u-t2:0"]
+    leads_json = repr(search_response_json(response)["possible_new_leads"])
+    assert D not in leads_json
+    assert "contact_id" not in leads_json
+    record = h.log.records[response.search_id]
+    assert [r.contact_id for r in record.results] == [D]
+    assert list(record.results[0].evidence_chunk_ids) == evidence
+    assert list(record.possible_new_lead_chunk_ids) == leads
+
+
+def _comparable(response: SearchResponse) -> dict[str, Any]:
+    body = search_response_json(response)
+    body.pop("search_id")
+    return body
+
+
+async def test_s04_ac50_tiered_response_deterministic() -> None:
+    first = await _h007_harness().search.search(scn.LEAD_A, POOL_QUERY)
+    second = await _h007_harness().search.search(scn.LEAD_A, POOL_QUERY)
+    assert first.search_id != second.search_id
+    assert _comparable(first) == _comparable(second)
+    assert (first.query_class, first.degraded, first.relaxations) == (
+        second.query_class,
+        second.degraded,
+        second.relaxations,
+    )
+    assert [r.contact_id for r in first.results] == H007_ORDER
+    assert first.results == second.results
+    assert first.possible_new_leads == second.possible_new_leads
+
+
+async def test_s04_ac53_trace_relaxations_unchanged() -> None:
+    h = _h007_harness()
+    run = await h.search.run(scn.LEAD_A, POOL_QUERY, "hybrid")
+    assert run.trace["relaxations"] == ["widen_geohash5", "drop_features"]
+    assert list(run.response.relaxations) == run.trace["relaxations"]
+    last = h.store.calls_to("vector_search")[-1].arg.location
+    assert last is not None
+    assert last.field == "geohash5"
+    trace_filter = run.trace["filter"]
+    assert isinstance(trace_filter, dict)
+    assert trace_filter["location"] == {"geohash5": list(last.values)}
+    semantic = await _h007_harness().search.run(scn.LEAD_A, POOL_QUERY, "semantic")
+    assert [r.contact_id for r in semantic.response.results] == H007_ORDER
