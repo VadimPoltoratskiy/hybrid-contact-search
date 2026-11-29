@@ -49,3 +49,21 @@ from rank 1 to 3.
 - Caveat: H-007 motivated this decision, so its recovery is not independent evidence. All
   numbers come from the same frozen golden set. Details: `verifications/EVAL-REPORT.md`,
   section "Tiered relaxation (2026-11-29)".
+
+## Refinement evaluated and rejected (2026-11-29)
+Proposed refinement R2: only content relaxations (`drop_timeframe`, `drop_features`) create a
+tier; `widen_geohash5` shares the current tier. It was evaluated by a paired offline replay of
+the same captured per-call hits for both providers (84 golden rows each; the replay reproduced
+the live R1 output exactly), against acceptance criteria fixed before the replay.
+
+| Hybrid MRR | location_only fake | location_only OpenAI | descriptive fake | descriptive OpenAI |
+|---|---|---|---|---|
+| R0 replace (original) | 0.6063 | 0.6500 | 0.9129 | 0.9129 |
+| R1 tiered (this ADR) | 0.5750 | 0.5875 | 0.9773 | 0.9432 |
+| R2 content-only tiers | 0.6063 | 0.6500 | 0.9697 | 0.9432 |
+
+R2 kept H-007 at rank 1 and recovered location_only on both providers, but failed the criterion
+"descriptive not lower than R1 on both providers": on the fake provider H-016 fell from rank 2
+to 3, because a higher-scoring contact first seen after geohash widening joined tier 0.
+Decision (user, 2026-11-29): keep R1. The location_only cost (paired replay: OpenAI MRR 0.650
+to 0.588) is accepted. The earlier live figure of 0.556 included live-provider noise.
