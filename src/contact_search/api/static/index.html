@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Contact search</title>
+<link rel="stylesheet" href="/static/styles.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="masthead">
+  <h1>Contact search</h1>
+  <form id="signin-form" class="signin" autocomplete="off">
+    <label for="token-input">User token</label>
+    <div class="row">
+      <input id="token-input" type="password" autocomplete="off" spellcheck="false" aria-describedby="token-msg">
+      <button id="signin-button" type="submit">Sign in</button>
+      <button id="signout-button" type="button" hidden>Sign out</button>
+    </div>
+    <p id="signin-state" class="signin-state">Signed out</p>
+    <p id="token-msg" class="inline-msg" aria-live="polite"></p>
+  </form>
+</header>
+<main class="page">
+  <form id="search-form" class="search" role="search" autocomplete="off">
+    <label for="search-input">Search contacts</label>
+    <div class="row">
+      <input id="search-input" type="search" maxlength="300" autocomplete="off" aria-describedby="search-msg">
+      <button id="search-button" type="submit">Search</button>
+    </div>
+    <p id="search-msg" class="inline-msg" aria-live="polite"></p>
+  </form>
+  <div id="alert" class="alert" role="alert"></div>
+  <section id="status" class="status" role="status" aria-live="polite">
+    <p id="summary" class="summary"></p>
+    <p id="degraded-notice" class="notice notice-degraded" hidden></p>
+    <ul id="relaxations" class="notice-list" hidden></ul>
+  </section>
+  <section id="results" class="results" aria-label="Results">
+    <p id="hint" class="hint">Search by name, email, phone, place or description.</p>
+    <p id="no-results" class="empty" hidden></p>
+    <ol id="result-list" class="result-list"></ol>
+  </section>
+  <section id="leads" class="leads" aria-labelledby="leads-heading" hidden>
+    <h2 id="leads-heading">Possible new leads</h2>
+    <ul id="lead-list" class="lead-list"></ul>
+  </section>
+</main>
+</body>
+</html>

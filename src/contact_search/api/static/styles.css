@@ -1,0 +1,299 @@
+/* Contact search UI. Plain CSS, same-origin only, no imports, no external resources. */
+
+:root {
+  color-scheme: light dark;
+  --bg: #f7f7f5;
+  --surface: #ffffff;
+  --text: #1c1c1a;
+  --muted: #5b5b57;
+  --border: #c9c9c3;
+  --accent: #1f4fa8;
+  --accent-text: #ffffff;
+  --focus: #b3470f;
+  --notice-bg: #fff6dc;
+  --notice-border: #a07400;
+  --alert-bg: #fde8e6;
+  --alert-border: #a8261b;
+  --chip-bg: #f1f3f7;
+  --cited-bg: #e3f1e5;
+  --cited-border: #2f7a3c;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161615;
+    --surface: #20201e;
+    --text: #ecece8;
+    --muted: #b1b1aa;
+    --border: #4a4a45;
+    --accent: #8fb0f0;
+    --accent-text: #10213f;
+    --focus: #f2a46b;
+    --notice-bg: #3a3014;
+    --notice-border: #d7b453;
+    --alert-bg: #3f1a17;
+    --alert-border: #ef8a80;
+    --chip-bg: #2a2c31;
+    --cited-bg: #1d3322;
+    --cited-border: #7fcf8c;
+  }
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+.masthead,
+.page {
+  max-width: 56rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
+.masthead {
+  border-bottom: 1px solid var(--border);
+}
+
+h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.5rem;
+}
+
+h2 {
+  font-size: 1.15rem;
+  margin: 1.5rem 0 0.5rem;
+}
+
+h3 {
+  font-size: 1.05rem;
+  margin: 0;
+}
+
+label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 0.25rem;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+input {
+  flex: 1 1 16rem;
+  min-width: 0;
+  padding: 0.5rem 0.6rem;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+button {
+  padding: 0.5rem 0.9rem;
+  font: inherit;
+  font-weight: 600;
+  color: var(--accent-text);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+button[type="button"] {
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+button:disabled {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+button:focus-visible,
+input:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.signin-state,
+.inline-msg,
+.hint,
+.empty {
+  margin: 0.4rem 0 0;
+  color: var(--muted);
+}
+
+.inline-msg:empty,
+.alert:empty,
+.summary:empty {
+  display: none;
+}
+
+.search {
+  margin-bottom: 1rem;
+}
+
+.alert {
+  margin: 0 0 1rem;
+  padding: 0.6rem 0.8rem;
+  background: var(--alert-bg);
+  border: 2px solid var(--alert-border);
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.status {
+  margin-bottom: 1rem;
+}
+
+.summary {
+  margin: 0 0 0.5rem;
+  font-weight: 600;
+}
+
+.notice,
+.notice-list li {
+  margin: 0 0 0.5rem;
+  padding: 0.5rem 0.75rem;
+  background: var(--notice-bg);
+  border: 1px solid var(--notice-border);
+  border-left-width: 4px;
+  border-radius: 4px;
+}
+
+.notice-list,
+.result-list,
+.lead-list,
+.chips {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.card,
+.lead {
+  margin: 0 0 1rem;
+  padding: 0.85rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.contact-id,
+.chip-meta {
+  margin: 0.15rem 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0.5rem 0;
+}
+
+.score,
+.badge {
+  display: inline-block;
+  padding: 0.05rem 0.45rem;
+  font-size: 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.badge {
+  background: var(--chip-bg);
+}
+
+.chip {
+  margin: 0.5rem 0;
+  padding: 0.5rem 0.75rem;
+  background: var(--chip-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.chip-text {
+  margin: 0;
+}
+
+.cited-mark {
+  display: inline-block;
+  margin-left: 0.4rem;
+  padding: 0 0.4rem;
+  background: var(--cited-bg);
+  border: 1px solid var(--cited-border);
+  border-radius: 999px;
+  font-size: 0.85rem;
+}
+
+.why {
+  margin-top: 0.25rem;
+}
+
+.panel {
+  margin-top: 0.75rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px dashed var(--border);
+  border-radius: 4px;
+}
+
+.panel p {
+  margin: 0 0 0.4rem;
+}
+
+.source-ref {
+  display: inline-block;
+  margin-right: 0.4rem;
+  padding: 0 0.4rem;
+  border: 1px solid var(--cited-border);
+  border-radius: 999px;
+  font-size: 0.85rem;
+}
+
+.panel-error {
+  font-weight: 600;
+  padding: 0.4rem 0.6rem;
+  background: var(--alert-bg);
+  border: 2px solid var(--alert-border);
+  border-radius: 4px;
+}
+
+.untrusted {
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+  white-space: pre-wrap;
+}

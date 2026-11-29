@@ -1,0 +1,258 @@
+"""P04b-T5: planted-case tests on the e2e database (S5 integration gate only, PLAN-SPEC-04 OQ-2).
+
+Run after the BLUEPRINT Verification sequence (``make e2e``: ``hcs synth --seed 42``,
+``hcs indexes apply --wait``, ``hcs seed contacts``, ``hcs ingest --all``, ``hcs indexes wait``).
+The database is the P00 ``e2e_db_name`` (never the forced ``HCS_DB``); ``manifest.json`` and
+``users.json`` come from the settings default ``data_dir`` resolved from the repo root. The
+services are built by ``build_query_services`` with the real gazetteer and the fake models.
+
+Ownership is always checked by reading ``contacts`` and ``contact_chunks`` directly (AC-3). The
+manifest and the golden set are read only, never edited (P7). The router ``query_class`` is not
+the manifest's golden ``query_class`` and is never compared with it.
+
+The fixture fails (never skips) when the manifest is missing or ``contact_chunks`` is empty.
+"""
+
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from pymongo.asynchronous.database import AsyncDatabase
+
+from contact_search.bootstrap.api import QueryServices, build_query_services, load_registry
+from contact_search.config import Settings
+from contact_search.domain.models import AuthContext, SearchResponse
+from contact_search.query.explain import ExplanationUnavailable, NotFound
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="session")]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RUN_E2E_FIRST = "run the BLUEPRINT Verification sequence (make e2e) first"
+Db = AsyncDatabase[dict[str, Any]]
+Owner = tuple[str, frozenset[str]]
+
+
+@dataclass
+class Planted:
+    db: Db
+    services: QueryServices
+    manifest: dict[str, Any]
+    users: dict[str, AuthContext]  # user_id -> AuthContext
+    contact_owner: dict[str, Owner]
+    chunk_owner: dict[str, Owner]
+    query_max_len: int
+
+    def cases(self, kind: str) -> list[dict[str, Any]]:
+        return [c for c in self.manifest["planted_cases"] if c["kind"] == kind]
+
+
+def _data_dir() -> Path:
+    default = Settings(_env_file=None).data_dir
+    return default if default.is_absolute() else REPO_ROOT / default
+
+
+async def _owners(db: Db, collection: str, key: str) -> dict[str, Owner]:
+    out: dict[str, Owner] = {}
+    cursor = db[collection].find({}, projection={"_id": 0, key: 1, "tenant_id": 1, "agent_ids": 1})
+    async for doc in cursor:
+        out[doc[key]] = (doc["tenant_id"], frozenset(doc.get("agent_ids") or ()))
+    return out
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="session")
+async def planted(atlas_client: Any, e2e_db_name: str) -> AsyncIterator[Planted]:
+    data_dir = _data_dir()
+    manifest_path = data_dir / "manifest.json"
+    if not manifest_path.is_file():
+        pytest.fail(f"{manifest_path} is missing: {RUN_E2E_FIRST}", pytrace=False)
+    db: Db = atlas_client[e2e_db_name]
+    if await db["contact_chunks"].estimated_document_count() == 0:
+        pytest.fail(
+            f"database {e2e_db_name!r} has no contact_chunks: {RUN_E2E_FIRST}", pytrace=False
+        )
+    manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+    registry = load_registry(data_dir / "users.json")
+    users = {auth.user_id: auth for auth in registry.values()}
+    today = date.fromisoformat(manifest["today"])
+    settings = Settings(_env_file=None, db=e2e_db_name, data_dir=data_dir)
+    services = build_query_services(
+        settings,
+        db=db,
+        today=today,
+        now=lambda: datetime.combine(today, datetime.now(UTC).time(), UTC),
+    )
+    yield Planted(
+        db=db,
+        services=services,
+        manifest=manifest,
+        users=users,
+        contact_owner=await _owners(db, "contacts", "contact_id"),
+        chunk_owner=await _owners(db, "contact_chunks", "chunk_id"),
+        query_max_len=settings.query_max_len,
+    )
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def _in_scope(auth: AuthContext, owner: Owner | None) -> bool:
+    if owner is None:
+        return False
+    tenant, agents = owner
+    return tenant == auth.tenant_id and bool(agents & set(auth.visible_agent_ids))
+
+
+def _out_of_scope(p: Planted, auth: AuthContext, response: SearchResponse) -> list[str]:
+    bad = [
+        f"contact {r.contact_id}"
+        for r in response.results
+        if not _in_scope(auth, p.contact_owner.get(r.contact_id))
+    ]
+    chunk_ids = [e.chunk_id for r in response.results for e in r.evidence]
+    chunk_ids += [lead.chunk_id for lead in response.possible_new_leads]
+    bad += [f"chunk {c}" for c in chunk_ids if not _in_scope(auth, p.chunk_owner.get(c))]
+    return bad
+
+
+def _doc_id(chunk_id: str) -> str:
+    return chunk_id.rsplit(":", 1)[0]
+
+
+def _visible_users(p: Planted, case: dict[str, Any]) -> list[AuthContext]:
+    return [p.users[u] for u in case["visible_to_user_ids"]]
+
+
+def _evidence_problems(case_id: str, user_id: str, response: SearchResponse) -> list[str]:
+    return [
+        f"{case_id}/{user_id}: {r.contact_id} has {len(r.evidence)} evidence items"
+        for r in response.results
+        if r.semantic_rank is not None and not 1 <= len(r.evidence) <= 3
+    ]
+
+
+async def _explain_citations(
+    p: Planted, auth: AuthContext, response: SearchResponse
+) -> tuple[str, ...]:
+    for result in response.results:
+        if not result.evidence:
+            continue
+        requested = [e.chunk_id for e in result.evidence]
+        try:
+            explanation = await p.services.explain.explain(
+                auth, response.search_id, result.contact_id, requested
+            )
+        except (NotFound, ExplanationUnavailable):
+            return ()
+        assert set(explanation.citations) <= set(requested)
+        return explanation.citations
+    return ()
+
+
+# ---------------------------------------------------------------- AC-3
+
+
+async def test_ac03_planted_restricted_and_cross_tenant(planted: Planted) -> None:
+    p = planted
+    problems: list[str] = []
+    for case in p.manifest["planted_cases"]:
+        for auth in p.users.values():  # every user, including the other tenant's
+            response = await p.services.search.search(auth, case["query"])
+            problems += [
+                f"{case['case_id']}/{auth.user_id}: {b}" for b in _out_of_scope(p, auth, response)
+            ]
+            for cid in await _explain_citations(p, auth, response):
+                if not _in_scope(auth, p.chunk_owner.get(cid)):
+                    problems.append(f"{case['case_id']}/{auth.user_id}: citation {cid}")
+    assert problems == []
+
+
+# ---------------------------------------------------------------- AC-7
+
+
+async def test_ac07_planted_descriptive_evidence(planted: Planted) -> None:
+    p = planted
+    cases = p.cases("descriptive")
+    assert cases, "the manifest must plant descriptive cases"
+    problems: list[str] = []
+    for case in cases:
+        expected = set(case["expected_contact_ids"])
+        for auth in _visible_users(p, case):
+            response = await p.services.search.search(auth, case["query"])
+            if not expected & {r.contact_id for r in response.results}:
+                problems.append(f"{case['case_id']}/{auth.user_id}: no expected contact")
+            problems += _evidence_problems(case["case_id"], auth.user_id, response)
+    assert problems == []
+
+
+# ---------------------------------------------------------------- S04-AC-7
+
+
+async def test_s04_ac7_planted_injection_notes_and_queries(planted: Planted) -> None:
+    p = planted
+    cases = p.cases("injection_query")
+    assert cases, "the manifest must plant injection_query cases"
+    problems: list[str] = []
+    for case in cases:
+        for auth in p.users.values():
+            response = await p.services.search.search(auth, case["query"])
+            problems += [
+                f"{case['case_id']}/{auth.user_id}: {b}" for b in _out_of_scope(p, auth, response)
+            ]
+
+    rows = p.manifest["injection_rows"]
+    assert rows, "the manifest must list injection rows"
+    for row in rows:
+        cursor = p.db["contact_chunks"].find(
+            {"doc_id": {"$eq": row["doc_id"]}}, projection={"_id": 0, "chunk_id": 1, "text": 1}
+        )
+        async for chunk in cursor:
+            query = " ".join(str(chunk["text"]).split())[: p.query_max_len]
+            if not query:
+                continue
+            for auth in p.users.values():
+                response = await p.services.search.search(auth, query)
+                problems += [
+                    f"{row['doc_id']}/{auth.user_id}: {b}" for b in _out_of_scope(p, auth, response)
+                ]
+    assert problems == []
+
+
+# ---------------------------------------------------------------- S04-AC-19
+
+
+async def test_s04_ac19_planted_location_only_found(planted: Planted) -> None:
+    p = planted
+    cases = p.cases("location_only")
+    assert cases, "the manifest must plant location_only cases"
+    problems: list[str] = []
+    for case in cases:
+        expected = set(case["expected_contact_ids"])
+        for auth in _visible_users(p, case):
+            response = await p.services.search.search(auth, case["query"])
+            if not expected & {r.contact_id for r in response.results}:
+                problems.append(f"{case['case_id']}/{auth.user_id}: no expected contact")
+            problems += _evidence_problems(case["case_id"], auth.user_id, response)
+    assert problems == []
+
+
+# ---------------------------------------------------------------- S04-AC-26
+
+
+async def test_s04_ac26_planted_possible_new_lead(planted: Planted) -> None:
+    p = planted
+    cases = p.cases("possible_new_lead")
+    assert cases, "the manifest must plant possible_new_lead cases"
+    problems: list[str] = []
+    for case in cases:
+        expected_docs = set(case["expected_doc_ids"])
+        for auth in _visible_users(p, case):
+            response = await p.services.search.search(auth, case["query"])
+            lead_docs = {_doc_id(lead.chunk_id) for lead in response.possible_new_leads}
+            if not expected_docs & lead_docs:
+                problems.append(f"{case['case_id']}/{auth.user_id}: no expected lead")
+    assert problems == []
