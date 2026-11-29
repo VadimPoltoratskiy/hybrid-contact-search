@@ -1,4 +1,7 @@
-"""P04b-T4: the full query path end to end against real Atlas (AC-6, AC-7, AC-8, S04-AC-45).
+"""P04b-T4, P04c-T3: the full query path end to end against real Atlas.
+
+AC-6, AC-7, AC-8, S04-AC-45, and the lexical fusion modes S04-AC-47..S04-AC-49 (ADR-003
+amendment).
 
 ``build_query_services`` over a throwaway database seeded with the deterministic query scenario,
 called in-process (``SearchService.search`` and ``ExplainService.explain``). The fake models are
@@ -30,6 +33,7 @@ from contact_search.api.schemas import search_response_json
 from contact_search.bootstrap.api import QueryServices, build_query_services
 from contact_search.config import Settings
 from contact_search.domain.filters import EXPLAIN_MAX_CHARS
+from contact_search.domain.fusion import LexicalFusion
 from contact_search.domain.models import SearchResponse
 from tests.fakes.search import scenario as scn
 from tests.fakes.search.geocoder import FakeGeocoder
@@ -47,7 +51,20 @@ QUERIES = (
     "Maria asked about a house with a garden near Lakeview",
     "condo with a garage in 78734",
     "Pedersn",
+    "Dana Pedersen house with a pool near Lakeview Drive",
+    "who do we know near Lakeview Drive",
 )
+# The expected lexical fusion mode of every query, from the S04-AC-47..49 rule and the heuristic
+# parse. An independent oracle: never computed with ``choose_lexical_fusion``.
+FUSION: dict[str, LexicalFusion] = {
+    "house with a pool on Lakeview Drive": "ignored",  # place-only list + type/features
+    "house with a pool on Lakeview Drive last spring": "ignored",
+    "Maria asked about a house with a garden near Lakeview": "ignored",  # no name fragment
+    "condo with a garage in 78734": "positional",  # lexical skipped (S04-AC-10)
+    "Pedersn": "positional",  # name-class baseline
+    "Dana Pedersen house with a pool near Lakeview Drive": "positional",  # name fragment + near
+    "who do we know near Lakeview Drive": "set",  # place only, no content
+}
 
 
 @dataclass
@@ -114,8 +131,10 @@ def _comparable(response: SearchResponse) -> dict[str, Any]:
 async def test_ac06_contacts_only_in_rrf_order(env: Env) -> None:
     contact_ids = {c["contact_id"] for c in env.scenario.contacts}
     chunk_ids = {c["chunk_id"] for c in env.scenario.chunks}
+    assert set(FUSION) == set(QUERIES)
     fused_both = 0
     for query in QUERIES:
+        mode = FUSION[query]
         response = await env.services.search.search(scn.LEAD_A, query)
         ids = [r.contact_id for r in response.results]
         assert len(ids) == len(set(ids)), query
@@ -123,17 +142,29 @@ async def test_ac06_contacts_only_in_rrf_order(env: Env) -> None:
         assert not set(ids) & chunk_ids
         for result in response.results:
             expected = 0.0
-            if result.lexical_rank is not None:
+            if result.lexical_rank is not None and mode == "positional":
                 expected += 1 / (RRF_K + result.lexical_rank)
+            elif result.lexical_rank is not None and mode == "set":
+                expected += 1 / (RRF_K + 1)
             if result.semantic_rank is not None:
                 expected += 1 / (RRF_K + result.semantic_rank)
-            assert result.score == expected, (query, result.contact_id)
+            assert result.score == expected, (query, mode, result.contact_id)
+            if mode == "ignored":  # only semantic contacts are returned (S04-AC-47)
+                assert result.semantic_rank is not None, (query, result.contact_id)
             fused_both += result.lexical_rank is not None and result.semantic_rank is not None
         keys = [(-r.score, r.contact_id) for r in response.results]
         assert keys == sorted(keys), query
-        for attr in ("lexical_rank", "semantic_rank"):
-            ranks = sorted(getattr(r, attr) for r in response.results if getattr(r, attr))
-            assert ranks == list(range(1, len(ranks) + 1)), (query, attr)
+        semantic_ranks = sorted(r.semantic_rank for r in response.results if r.semantic_rank)
+        assert semantic_ranks == list(range(1, len(semantic_ranks) + 1)), query
+        lexical_ranks = sorted(r.lexical_rank for r in response.results if r.lexical_rank)
+        if mode == "ignored":  # a dropped geo-only contact leaves a gap by design
+            assert len(lexical_ranks) == len(set(lexical_ranks)), query
+            assert all(1 <= rank <= 50 for rank in lexical_ranks), query
+        else:
+            assert lexical_ranks == list(range(1, len(lexical_ranks) + 1)), query
+        if mode == "set" or query.startswith("Dana Pedersen"):  # the mode is really exercised
+            assert lexical_ranks, query
+            assert semantic_ranks, query
     assert fused_both > 0  # at least one contact came from both retrievers
 
 

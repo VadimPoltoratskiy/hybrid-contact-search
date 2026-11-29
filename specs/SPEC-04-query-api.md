@@ -2,7 +2,7 @@
 Status: approved
 Area: query-api
 Phases: P04a (hermetic: router, filter validation, scope, fusion, relaxation, query service, API), P04b (Mongo search store, pipelines, search log, `hcs serve` wiring, integration tests)
-Owns: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-7, AC-8, AC-9, AC-13, S04-AC-1..S04-AC-46   Depends on: SPEC-01 (`users.json` token registry, gazetteer, controlled vocabulary inputs, planted cases), SPEC-02 (chunk content: `links`, `contact_ids`, link confidence values, non-empty `agent_ids` per D8, `event_date` as a date), SPEC-03 (`contacts` and `contact_chunks` documents, `contacts_search` and `contact_chunks_vec` definitions, `search_log` collection with unique `search_id`, the search-visibility wait), SPEC-06 (S06-AC-1, S06-AC-2: page content and its CSP / `nosniff` headers, served through this spec's static mount), P00 foundation (email/phone normalisation, geohash encode and neighbours, vocabulary, fake models, ports), ADR-002, ADR-003, ADR-007, ADR-009, ADR-011, ADR-012
+Owns: AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, AC-7, AC-8, AC-9, AC-13, S04-AC-1..S04-AC-49   Depends on: SPEC-01 (`users.json` token registry, gazetteer, controlled vocabulary inputs, planted cases), SPEC-02 (chunk content: `links`, `contact_ids`, link confidence values, non-empty `agent_ids` per D8, `event_date` as a date), SPEC-03 (`contacts` and `contact_chunks` documents, `contacts_search` and `contact_chunks_vec` definitions, `search_log` collection with unique `search_id`, the search-visibility wait), SPEC-06 (S06-AC-1, S06-AC-2: page content and its CSP / `nosniff` headers, served through this spec's static mount), P00 foundation (email/phone normalisation, geohash encode and neighbours, vocabulary, fake models, ports), ADR-002, ADR-003, ADR-007, ADR-009, ADR-011, ADR-012
 
 ## Context
 
@@ -42,7 +42,7 @@ Principles that bind this area and how they are proved:
 | P4 idempotent ingestion | None: this area reads only. | n/a |
 | P5 cheapest step | The router runs first. A search makes at most one parse call (none on a cache hit) and at most one embedding call, and never generates text. Relaxation reuses the query vector. | AC-1, S04-AC-12, S04-AC-13, S04-AC-22 |
 | P6 evidence over assertion | Each semantic contact carries 1-3 passages with source and date. A low-confidence link is never the only reason a contact appears. | AC-7, S04-AC-25..S04-AC-27 |
-| P7 no invented metrics | No metric is computed here. Eval modes reuse this pipeline unchanged (S04-AC-46). The fakes carry no tuning to the golden set. | S04-AC-45, S04-AC-46 |
+| P7 no invented metrics | No metric is computed here. Eval modes reuse this pipeline unchanged (S04-AC-46). The fakes carry no tuning to the golden set. The fusion set-semantics rule reads validated parse fields only, never golden-set labels or classes (S04-Q23). | S04-AC-45, S04-AC-46, S04-AC-47..S04-AC-49 |
 
 ## Goals / Non-goals
 
@@ -146,7 +146,7 @@ Spec-local criteria:
 | S04-AC-22 | When filtered vector retrieval returns fewer than 10 chunks (the fixed relaxation threshold, S04-Q1), the system shall relax in this fixed order: drop the timeframe, then widen the fine-location filter from `geohash6` to the 9 cells made of the point's `geohash5` cell and its 8 neighbours, then drop the features. It shall skip any step whose filter is absent, re-run vector retrieval after each applied step with the same query vector, stop at the first step that returns at least 10 chunks, and list each applied step in `relaxations` in order. |
 | S04-AC-23 | The system shall keep the security scope, and any zip or city location filter, unchanged in every relaxation step, and shall not apply relaxation to the lexical retriever. |
 | **Grouping, fusion and evidence** | |
-| S04-AC-24 | The system shall rank the semantic list by each contact's best chunk vector score (ties by `contact_id` ascending) and the lexical list by search score (ties by `contact_id` ascending). It shall score each contact as the sum over the lists it appears in of 1 / (`HCS_RRF_K` + rank), with 1-based ranks. Results shall be ordered by that score descending, ties by `contact_id` ascending. Each result shall report `lexical_rank` and `semantic_rank` only for the lists it appears in. |
+| S04-AC-24 | The system shall rank the semantic list by each contact's best chunk vector score (ties by `contact_id` ascending) and the lexical list by search score (ties by `contact_id` ascending). It shall score each contact as the sum over the lists it appears in of 1 / (`HCS_RRF_K` + rank), with 1-based ranks. Results shall be ordered by that score descending, ties by `contact_id` ascending. Each result shall report `lexical_rank` and `semantic_rank` only for the lists it appears in. The lexical term of the score is replaced as S04-AC-47 and S04-AC-48 state for a place-only lexical list. |
 | S04-AC-25 | The system shall count a retrieved chunk toward a contact only through a link to that contact whose confidence is at least `HCS_LINK_CONFIDENCE_MIN`. A contact reached only through weaker links shall get no `semantic_rank` and no evidence, and shall appear only if the lexical list contains it. |
 | S04-AC-26 | When a retrieved in-scope chunk has no link at or above `HCS_LINK_CONFIDENCE_MIN`, the system shall return it under `possible_new_leads` (ordered by vector score, ties by `chunk_id`), never under a contact, and without revealing any weakly linked contact (S04-Q8). |
 | S04-AC-27 | The system shall attach to each semantically matched contact its qualifying chunks with the highest vector scores, at most 3 (ties by `chunk_id` ascending). Each shall carry `chunk_id`, `text`, `source` and `event_date` as a `YYYY-MM-DD` string. Lexical-only results shall carry an empty `evidence` list. |
@@ -174,6 +174,10 @@ Spec-local criteria:
 | **Determinism and eval** | |
 | S04-AC-45 | The system shall return identical `query_class`, `degraded`, `relaxations`, `results` (ids, names, scores, ranks, evidence) and `possible_new_leads` for the same stored data, settings (including `HCS_TODAY`), scope and query, with only `search_id` differing. |
 | S04-AC-46 | Where the eval harness selects a retrieval mode, the system shall run the same pipeline in-process, with no HTTP mode parameter: `lexical` runs the baseline for every query, `semantic` runs the parse and vector path for every query (router bypassed, lexical list empty, and on a failure or timeout an empty list with `degraded` true instead of a lexical fallback), and `hybrid` behaves exactly as `POST /search`. Every mode shall also return, to in-process callers only, the applied scope, the validated filter and the relaxations of that search (S04-Q19, aligned with S05-Q1 and S05-Q11). |
+| **Fusion set semantics (S04-Q23, ADR-003 amendment)** | |
+| S04-AC-47 | When a hybrid-path lexical retriever runs with no validated name fragment and a fine-location `geoWithin` clause as its only `should` clause (a place-only lexical list, whose hits all carry the same constant score), and the validated parse also carries `property.type`, a non-null `property.beds`, a non-empty `property.features`, `intent` or `timeframe`, the system shall give the lexical list no weight in fusion: each result's score shall be 1 / (`HCS_RRF_K` + semantic rank), only contacts in the semantic list shall be returned, and a returned contact that is also in the lexical list shall still report its positional `lexical_rank`. |
+| S04-AC-48 | When a hybrid-path lexical retriever runs with no validated name fragment and a fine-location `geoWithin` clause as its only `should` clause, and the validated parse carries none of `property.type`, a non-null `property.beds`, a non-empty `property.features`, `intent` or `timeframe`, the system shall give every contact in the lexical list a fusion lexical rank of 1, so its lexical term is 1 / (`HCS_RRF_K` + 1), add the semantic term of S04-AC-24, and order and tie-break the results as S04-AC-24 states. |
+| S04-AC-49 | The system shall choose between S04-AC-47, S04-AC-48 and the positional fusion of S04-AC-24 from the validated parse fields and the built lexical clauses only, never from golden-set labels or query classes; shall apply the positional fusion of S04-AC-24 unchanged to every hybrid search with a validated name fragment, to the lexical baseline path and to every search while the semantic flag is off; and shall report as `lexical_rank` the 1-based positional rank of S04-AC-24 in every case, so that only the fusion score changes. |
 
 ## Diagrams
 
@@ -203,7 +207,7 @@ flowchart TD
   T -- yes --> RS["Apply next relaxation step, record it"] --> VS
   T -- no --> GR["Group chunks by qualifying links, possible new leads"]
   GR --> HY["Hydrate semantic contacts under scope"]
-  LX --> FU["RRF k = HCS_RRF_K at contact level, top 3 evidence"]
+  LX --> FU["RRF k = HCS_RRF_K at contact level, place-only lexical list as a set, top 3 evidence"]
   HY --> FU
   BASE --> OUT["Response plus search record"]
   DEG --> OUT
@@ -334,8 +338,8 @@ Response 200 (A.5):
 | `results` | object[] | At most 20, in fused order (S04-AC-24, S04-AC-28). |
 | `results[].contact_id` | string | From `contacts`. |
 | `results[].name` | string | `first_name` and `last_name` joined by one space, from the scoped contact document. |
-| `results[].score` | number | The RRF score. On lexical-only and degraded responses it is computed over the lexical list alone, so the order equals the lexical rank. |
-| `results[].lexical_rank` | integer, optional | 1-based. Present only if the contact is in the lexical list. |
+| `results[].score` | number | The RRF score. On lexical-only and degraded responses it is computed over the lexical list alone, so the order equals the lexical rank. For a place-only lexical list it follows S04-AC-47 or S04-AC-48. |
+| `results[].lexical_rank` | integer, optional | 1-based positional rank (S04-AC-24), also when S04-AC-47 or S04-AC-48 changes the fusion score (S04-AC-49). Present only if the contact is in the lexical list and is returned. |
 | `results[].semantic_rank` | integer, optional | 1-based. Present only if the contact is in the semantic list. |
 | `results[].evidence` | object[] | 1-3 items for a semantically matched contact, otherwise empty (AC-7, S04-AC-27). |
 | `possible_new_leads` | object[] | At most 5, same item shape as evidence (S04-AC-26). Empty on lexical-only and degraded responses. |
@@ -424,6 +428,27 @@ Drop log record (structured server log, never returned to clients). The reason v
   (confidence at or above `HCS_LINK_CONFIDENCE_MIN`) assign chunks to contacts. Chunks with no
   qualifying link become possible new leads. Contacts are then hydrated under scope (D6).
 - **Fusion (ADR-003).** RRF over the two contact lists, with `k` = `HCS_RRF_K` (default 60).
+  Ranks are positional (S04-AC-24), except for a place-only lexical list: the hybrid lexical
+  retriever ran with no name fragment and the fine-location `geoWithin` circle as its only
+  `should` clause, so every hit has the same constant score and its positional order is only
+  the `contact_id` tie-break. Such a list is treated as a set (ADR-003 amendment, S04-Q23):
+  - if the validated parse also carries content beyond the place (`property.type`, non-null
+    `property.beds`, non-empty `property.features`, `intent` or `timeframe`), the lexical list
+    gets no weight and only semantic contacts are returned (S04-AC-47). The vector retriever
+    already applies the location as its geohash pre-filter (AC-5), so the geo list would count
+    the place twice and add contacts who merely live nearby;
+  - otherwise (a place-only query) every lexical member gets fusion rank 1 and RRF combines it
+    with the semantic positional ranks (S04-AC-48).
+  The rule reads validated parse fields and the built lexical clauses only (S04-AC-49). A name
+  fragment, the lexical baseline and the flag-off path keep positional ranks. Reported
+  `lexical_rank` values stay positional in every case. Worked example with `k` = 60, lexical
+  list [A, B, C] (place-only) and semantic list [C, D]:
+
+  | Case | Order and scores | Reported ranks |
+  |---|---|---|
+  | Content present (S04-AC-47) | C 1/61, D 1/62; A and B not returned | C: lexical 3, semantic 1; D: semantic 2 |
+  | Place only (S04-AC-48) | C 1/61 + 1/61, A 1/61, B 1/61, D 1/62 | A: lexical 1; B: lexical 2; C: lexical 3, semantic 1; D: semantic 2 |
+  | Same lists, name fragment present (S04-AC-24, unchanged) | C 1/63 + 1/61, A 1/61, B 1/62, D 1/62 | as positional |
 
 ### Chunk and contact fields consumed (SPEC-02, SPEC-03)
 
@@ -585,6 +610,12 @@ Each in-process result also carries an applied-filter trace, in the shape SPEC-0
 | Same chunk linked to two contacts | Evidence for both, if both links qualify and both hydrate. |
 | Contact in both lists | One result with both ranks and the summed RRF score (S04-AC-24). |
 | Equal RRF scores | Ordered by `contact_id` ascending (S04-AC-24). |
+| Fine location, no name fragment, parse also has `property.features` (for example "3-bed with a pool near Lakeview") | The geo lexical list gets no fusion weight; results are the semantic contacts in semantic order; a contact also in the geo list keeps its positional `lexical_rank` (S04-AC-47). |
+| Fine location only ("who do we know near Lakeview") | Every geo-list contact gets fusion lexical rank 1; contacts in both lists rise above geo-only and semantic-only ones; reported `lexical_rank` stays positional (S04-AC-48). |
+| Fine location plus a name fragment | Positional ranks, unchanged (S04-AC-49). |
+| Coarse location (zip or city), no name fragment | Lexical retriever skipped (S04-AC-10); S04-AC-47 and S04-AC-48 do not apply. |
+| Fine location, no name fragment, the only content field was dropped by validation (for example `intent: "landlord"`) | Treated as place-only, because the rule reads validated fields only (S04-AC-48, S04-AC-49). |
+| Place-only lexical list and vector relaxation applies (any step) | The lexical clauses are never relaxed (S04-AC-23) and the decision is made on the validated parse, so S04-AC-47 or S04-AC-48 applies exactly as without relaxation, even after `drop_timeframe` or `drop_features`. |
 | Tenant A user posts explain for a tenant B `search_id` | 404 with the same body as an unknown id (S04-AC-31). |
 | Restricted agent sends chunk ids of another agent's notes | Not in its search's evidence or not in scope, so filtered out. 404 if none survive (S04-AC-30, S04-AC-31). |
 | Explain `chunk_ids` with 4 items | 422. |
@@ -654,6 +685,7 @@ review. See Decisions; the item IDs are kept there so existing references stay v
 | S04-Q20 | If the search-record write fails, the search response is still returned and the failure logged; later explain and events get 404. Folded into S04-AC-40. |
 | S04-Q21 | Out of scope: returning the validated parsed filters for display. Recorded in Non-goals. |
 | S04-Q22 | Out of scope: pagination or "load more" beyond the result cap. Recorded in Non-goals. |
+| S04-Q23 | 2026-11-29 fusion set-semantics (user-requested tuning; see ADR-003 amendment for evidence). A place-only hybrid lexical list (no name fragment, fine-location `geoWithin` as the only `should` clause, constant scores) is a set: with content beyond the place in the validated parse it gets no fusion weight; for a place-only query every member gets fusion lexical rank 1. Name-fragment, baseline and flag-off fusion and the reported `lexical_rank` are unchanged. Gate fields are validated parse fields only. Folded into S04-AC-24, S04-AC-47..S04-AC-49 and Contracts "Fusion". AC-6 wording is unchanged. |
 
 Cross-spec decisions noted here (owned elsewhere, no new criterion in this spec): chunk
 visibility is the source row owner only and linking never widens it (SPEC-02), which S04-AC-6
@@ -720,6 +752,9 @@ the eval gate on recall@10, MRR and nDCG@10 (SPEC-05), which consumes S04-AC-46.
 | S04-AC-44 | DESIGN 2.5; BLUEPRINT A.2; security skill "Prompt injection" | `test_s04_ac44_*` (spy captures the arguments passed to the model; the parse schema has no scope field) | hermetic |
 | S04-AC-45 | BLUEPRINT A.10; ADR-007 (fake providers) | `test_s04_ac45_*` | hermetic + integration |
 | S04-AC-46 | BLUEPRINT D9, ARCH-08, P05 "per class × mode"; S04-Q19 | `test_s04_ac46_*` | hermetic |
+| S04-AC-47 | DESIGN B5; AC-5, AC-6; ADR-003 Amendment (2026-11-29); S04-Q23 | `test_s04_ac47_*` | hermetic |
+| S04-AC-48 | DESIGN B5; AC-6; ADR-003 Amendment (2026-11-29); S04-Q23 | `test_s04_ac48_*` | hermetic |
+| S04-AC-49 | ADR-003 Amendment (2026-11-29); constitution P1, P7; BLUEPRINT D9; S04-Q23 | `test_s04_ac49_*` | hermetic |
 
 ## Verification
 
@@ -790,3 +825,6 @@ recipes need `docker compose up -d --wait`, then `hcs synth --seed 42`,
 | S04-AC-44 | `uv run pytest -q -k test_s04_ac44_`: the parse spy receives the query as a quoted data value next to `today`; the explain spy receives passages labelled by chunk id; the parse function schema has no `tenant_id`/`agent_ids` property. |
 | S04-AC-45 | `uv run pytest -q -k test_s04_ac45_`: two runs of the same search give equal responses excluding `search_id`; integration repeats this on seeded data. |
 | S04-AC-46 | `uv run pytest -q -k test_s04_ac46_`: `lexical` mode equals the baseline; `semantic` mode on a name query still calls parse and vector and has no `lexical_rank`; `semantic` mode with a scripted parse exception returns empty results with `degraded` true; `hybrid` mode equals the `POST /search` results for the same query; each mode's trace scope equals the auth-context scope, and the trace is absent from the HTTP response. |
+| S04-AC-47 | `uv run pytest -q -k test_s04_ac47_`: with `HCS_RRF_K=60`, a scripted parse with a fine location, no name fragment and `property.features` `["pool"]`, a lexical fake returning [A, B, C] with equal scores and a vector fake giving semantic [C, D] yield results [C, D] with scores 1/61 and 1/62, C reporting `lexical_rank` 3 and `semantic_rank` 1, and A and B absent; repeating with each of `property.type`, `property.beds` 0, `intent` and `timeframe` alone gives the same result. |
+| S04-AC-48 | `uv run pytest -q -k test_s04_ac48_`: the same fakes with a parse holding only the fine location yield order [C, A, B, D] with scores 2/61, 1/61, 1/61, 1/62, and reported `lexical_rank` 1, 2, 3 for A, B, C. |
+| S04-AC-49 | `uv run pytest -q -k test_s04_ac49_`: the same fakes with a name fragment added yield the positional S04-AC-24 scores (C 1/63 + 1/61, A 1/61, B 1/62, D 1/62); the baseline and flag-off responses are unchanged; a parse whose only content field is dropped by validation follows S04-AC-48; the decision function receives no golden-set row or class (spy or signature check). Eval: `hcs eval --modes lexical,semantic,hybrid --gate` reports name and typo cells unchanged against the previous report. |

@@ -20,6 +20,8 @@ from typing import Any, Final, Literal
 
 from contact_search.domain.contracts import QueryClass
 from contact_search.domain.fusion import (
+    LexicalFusion,
+    choose_lexical_fusion,
     lexical_ranking,
     possible_new_leads,
     rrf,
@@ -273,7 +275,14 @@ class SearchService:
 
         if isinstance(outcome, Degraded):
             return await self._degraded(scope, normalized, search_id, outcome)
-        response = self._fuse(outcome, lex_hits, search_id, query_class)
+        # The validated, unrelaxed parse and the built lexical clauses (S04-AC-49).
+        response = self._fuse(
+            outcome,
+            lex_hits,
+            search_id,
+            query_class,
+            lexical_fusion=choose_lexical_fusion(outcome.parsed, outcome.lexical_spec),
+        )
         trace = _filter_trace(outcome.parsed, outcome.vector_spec.location)
         return _Run(response=response, scope=scope, normalized=normalized, filter=trace)
 
@@ -316,6 +325,8 @@ class SearchService:
         lex_hits: list[LexicalHit],
         search_id: str,
         query_class: QueryClass,
+        *,
+        lexical_fusion: LexicalFusion = "positional",
     ) -> SearchResponse:
         hydrated = {ref.contact_id: ref for ref in outcome.hydrated}
         names: dict[str, str] = {}
@@ -327,6 +338,7 @@ class SearchService:
             lexical_ranking(lex_hits),
             semantic_ranking(outcome.grouping, hydrated),
             k=self._settings.rrf_k,
+            lexical_fusion=lexical_fusion,
         )
         results = tuple(
             SearchResult(

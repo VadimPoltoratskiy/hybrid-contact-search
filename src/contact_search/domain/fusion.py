@@ -4,13 +4,28 @@ Chunks are grouped into contacts here, in the application, never with ``$unwind/
 the store (D5). A link counts only at or above the link-confidence minimum, so a weak link is
 never the sole reason a contact appears (S04-AC-25). Chunks with no qualifying link are lead
 candidates (S04-AC-26). Every ordering breaks ties by id, never by the salted builtin hash.
+
+A lexical list built from the fine-location ``geoWithin`` clause alone gives every hit the same
+constant score, so it is a set, not a ranking (ADR-003 amendment, 2026-11-29). On the hybrid
+path ``choose_lexical_fusion`` decides how it is fused from the validated parse and the built
+lexical clauses only (S04-AC-49): ignored when the parse carries content beyond the place
+(S04-AC-47), every member at rank 1 otherwise (S04-AC-48). Everything else is positional
+(S04-AC-24).
 """
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
-from contact_search.domain.models import EvidencePassage, LexicalHit, VectorHit
+from contact_search.domain.models import (
+    EvidencePassage,
+    LexicalHit,
+    LexicalQuery,
+    ParsedQuery,
+    VectorHit,
+)
+
+type LexicalFusion = Literal["positional", "set", "ignored"]
 
 RESULT_CAP: Final = 20
 LEAD_CAP: Final = 5
@@ -85,19 +100,75 @@ def lexical_ranking(hits: Sequence[LexicalHit]) -> list[str]:
     return [cid for cid, _ in sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))]
 
 
+def has_content_beyond_place(parsed: ParsedQuery) -> bool:
+    """Type, non-null beds (0 counts), features, intent or timeframe (S04-AC-47).
+
+    ``name_fragment``, ``location_text`` and ``semantic_text`` never count.
+    """
+    prop = parsed.property
+    return (
+        prop.type is not None
+        or prop.beds is not None
+        or bool(prop.features)
+        or parsed.intent is not None
+        or parsed.timeframe is not None
+    )
+
+
+def is_place_only_lexical(lexical: LexicalQuery | None) -> bool:
+    """The fine-location circle is the only ``should`` clause (S04-AC-47, S04-AC-48).
+
+    ``coarse`` is a ``compound.filter``, not a ``should`` clause, so it does not change the
+    constant score and is ignored here.
+    """
+    return (
+        lexical is not None
+        and lexical.near is not None
+        and lexical.name_text is None
+        and lexical.email is None
+        and lexical.phone is None
+    )
+
+
+def choose_lexical_fusion(parsed: ParsedQuery, lexical: LexicalQuery | None) -> LexicalFusion:
+    """How the hybrid lexical list is fused (S04-AC-49, ADR-003 amendment).
+
+    Reads the validated parse and the built lexical clauses only: never a query class, a
+    golden row or hit scores (the constant score is a property of the clause shape).
+    """
+    if not is_place_only_lexical(lexical):
+        return "positional"
+    return "ignored" if has_content_beyond_place(parsed) else "set"
+
+
 def rrf(
-    lexical: Sequence[str], semantic: Sequence[str], *, k: int, limit: int = RESULT_CAP
+    lexical: Sequence[str],
+    semantic: Sequence[str],
+    *,
+    k: int,
+    limit: int = RESULT_CAP,
+    lexical_fusion: LexicalFusion = "positional",
 ) -> list[FusedEntry]:
-    """Reciprocal Rank Fusion with 1-based ranks (S04-AC-24). Raw floats, never rounded."""
+    """Reciprocal Rank Fusion with 1-based ranks. Raw floats, never rounded.
+
+    - ``"positional"``: lexical term ``1 / (k + lexical rank)`` (S04-AC-24).
+    - ``"set"``: lexical term ``1 / (k + 1)`` for every lexical member (S04-AC-48).
+    - ``"ignored"``: only semantic contacts are candidates, scored ``1 / (k + semantic rank)``
+      (S04-AC-47).
+
+    In every mode the reported ``lexical_rank`` is the positional rank in ``lexical`` (S04-AC-49).
+    Sorting by ``(-score, contact_id)`` and the ``limit`` cut come after the mode is applied.
+    """
     lex_rank = {cid: i for i, cid in enumerate(lexical, start=1)}
     sem_rank = {cid: i for i, cid in enumerate(semantic, start=1)}
+    candidates = set(sem_rank) if lexical_fusion == "ignored" else set(lex_rank) | set(sem_rank)
     entries: list[FusedEntry] = []
-    for cid in sorted(set(lex_rank) | set(sem_rank)):
+    for cid in sorted(candidates):
         score = 0.0
         lr = lex_rank.get(cid)
         sr = sem_rank.get(cid)
-        if lr is not None:
-            score += 1 / (k + lr)
+        if lr is not None and lexical_fusion != "ignored":
+            score += 1 / (k + (1 if lexical_fusion == "set" else lr))
         if sr is not None:
             score += 1 / (k + sr)
         entries.append(FusedEntry(contact_id=cid, score=score, lexical_rank=lr, semantic_rank=sr))
