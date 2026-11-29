@@ -18,6 +18,7 @@ decisions from `docs/design/BLUEPRINT.md` (D-numbers cited in each ADR).
 | [010](ADR-010-parquet-cli-runner.md) | Local Parquet warehouse + `hcs ingest` CLI runner | Accepted |
 | [011](ADR-011-router-in-fastapi.md) | B1 router inside FastAPI, semantic feature flag | Accepted |
 | [012](ADR-012-pymongo-direct.md) | Direct pymongo aggregation; LangChain only for models and splitter | Accepted |
+| [013](ADR-013-tiered-relaxation.md) | Tiered relaxation keeps stricter-filter hits ahead | Accepted |
 
 ## Adding an ADR
 Next number, file `ADR-0NN-<slug>.md`, same four sections. A decision that changes an earlier
