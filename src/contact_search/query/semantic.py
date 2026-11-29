@@ -12,6 +12,15 @@ with the call's tier (``len(relaxations)`` when the call is made), and the retri
 call's hits only, so the steps, the call count and the single query vector are unchanged
 (S04-AC-53).
 
+Query-side gazetteer fallback (S04-AC-54..S04-AC-58, ADR-009 amendment 2026-11-29): when the
+validated parse (cached or fresh) yields no location, because ``location_text`` is absent, did not
+geocode or the parse was malformed, the normalised query is scanned with
+``Geocoder.find_places`` and ``first_place_mention`` picks one place (fine first, then coarse,
+each in text order). That place builds the same ``LocationPlan`` as a model location. A model
+location that geocodes is never overridden, the scanned text only selects gazetteer entries
+(never another plan field or the scope, SEC-P3), the cached parse stays as validated, and no
+model, embed or vector call is added. ``location_source`` records which path supplied it.
+
 Failures: a model or embedder failure, a bad vector or any vector-store error returns
 ``Degraded``; a hydration ``StoreError`` propagates (503). Both bounds (``parse_timeout_ms`` on
 the parse call, ``search_timeout_ms`` on the whole branch) give ``Degraded(cause="timeout")``.
@@ -28,6 +37,7 @@ from contact_search.domain.filters import (
     GEO_RADIUS_M,
     LocationPlan,
     embed_text,
+    first_place_mention,
     location_filter,
     validate_parsed_query,
     validate_query_vector,
@@ -53,6 +63,7 @@ VECTOR_LIMIT: Final = 50
 logger = logging.getLogger("contact_search.query")
 
 type DegradeCause = Literal["timeout", "error"]
+type LocationSource = Literal["model", "gazetteer_fallback"]
 
 
 def log_event(level: int, event: str, **fields: object) -> None:
@@ -67,6 +78,7 @@ class SearchPlan:
     location: LocationPlan | None
     lexical: LexicalQuery | None
     text: str  # the text to embed
+    location_source: LocationSource | None  # None exactly when ``location`` is None
 
 
 @dataclass(frozen=True)
@@ -88,6 +100,7 @@ class SemanticOutcome:
     hydrated: tuple[ContactRef, ...]
     embed_calls: int
     vector_calls: int
+    location_source: LocationSource | None
 
 
 class SemanticBranch:
@@ -162,6 +175,7 @@ class SemanticBranch:
             malformed = result.malformed
 
         location: LocationPlan | None = None
+        source: LocationSource | None = None
         if parsed.location_text is not None:
             try:
                 async with asyncio.timeout_at(deadline):
@@ -176,13 +190,42 @@ class SemanticBranch:
                     field="location_text",
                     reason="not_geocodable",
                 )
+            else:
+                source = "model"
+        if location is None:  # S04-AC-54: scan the same normalised text the parse saw
+            try:
+                async with asyncio.timeout_at(deadline):
+                    mentions = await self._scan(normalized, search_id)
+            except TimeoutError:
+                return self._degrade("timeout", "geocode", search_id)
+            match = first_place_mention(mentions)
+            if match is not None:
+                location = location_filter(match)
+                if location is not None:
+                    source = "gazetteer_fallback"
         return SearchPlan(
             parsed=parsed,
             malformed=malformed,
             location=location,
             lexical=_hybrid_lexical(parsed, location),
             text=embed_text(parsed, normalized),
+            location_source=source,
         )
+
+    async def _scan(self, normalized: str, search_id: str) -> list[GeoMatch]:
+        """The gazetteer mentions in text order; none when the scan fails (S04-AC-54)."""
+        try:
+            return list(await self._geocoder.find_places(normalized))
+        except TimeoutError:
+            raise
+        except Exception:  # GeocoderError or any failure: no fallback location, never degraded
+            log_event(
+                logging.INFO,
+                "location_fallback_unavailable",
+                search_id=search_id,
+                reason="geocoder_error",
+            )
+            return []
 
     async def _locate(self, text: str) -> LocationPlan | None:
         match: GeoMatch | None
@@ -266,6 +309,7 @@ class SemanticBranch:
             hydrated=tuple(hydrated[cid] for cid in sorted(hydrated)),
             embed_calls=embed_calls,
             vector_calls=vector_calls,
+            location_source=plan.location_source,
         )
 
     async def run(

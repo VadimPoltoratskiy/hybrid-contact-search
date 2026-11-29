@@ -40,6 +40,7 @@ from tests.fakes.search.stores import InMemorySearchStore
 
 SCOPE = scope_from_auth(scn.LEAD_A)
 POOL_QUERY = "house with a pool near Lakeview Drive"
+PLACE_FREE_QUERY = "house with a pool near the old quarry"  # names no gazetteer place
 FULL_QUERY = "house with a pool near Lakeview Drive last spring"
 
 
@@ -150,7 +151,11 @@ async def test_s04_ac15_malformed_continues_not_degraded(caplog: pytest.LogCaptu
         assert _records(caplog, "search_degraded") == []
         assert parts.embedder.calls == [("embed_query", POOL_QUERY)]
         spec = parts.store.calls_to("vector_search")[0].arg
-        assert spec.location is None
+        # The query names Lakeview Drive, so the gazetteer fallback supplies it (S04-AC-54).
+        assert spec.location is not None
+        assert spec.location.field == "geohash6"
+        assert set(spec.location.values) == set(geohash.cell_and_neighbours(scn.STREET_G6))
+        assert len(spec.location.values) == 9
         assert spec.features == ()
         assert spec.timeframe is None
 
@@ -170,8 +175,8 @@ async def test_s04_ac17_embed_receives_normalised_query() -> None:
 async def test_s04_ac21_atlantis_and_geocoder_error(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO, logger="contact_search.query")
     raw = {"name_fragment": "Dana", "location_text": "Atlantis"}
-    parts = make_branch(parse_script={POOL_QUERY: raw})
-    outcome = await _run(parts, POOL_QUERY)
+    parts = make_branch(parse_script={PLACE_FREE_QUERY: raw})
+    outcome = await _run(parts, PLACE_FREE_QUERY)
     assert isinstance(outcome, SemanticOutcome)
     assert outcome.location_plan is None
     assert outcome.vector_spec.location is None
@@ -183,12 +188,32 @@ async def test_s04_ac21_atlantis_and_geocoder_error(caplog: pytest.LogCaptureFix
 
     caplog.clear()
     failing = FakeGeocoder(scn.gazetteer_entries(), raise_for={"Lakeview"})
-    parts = make_branch(parse_script={POOL_QUERY: {"location_text": "Lakeview"}}, geocoder=failing)
-    outcome = await _run(parts, POOL_QUERY)
+    parts = make_branch(
+        parse_script={PLACE_FREE_QUERY: {"location_text": "Lakeview"}}, geocoder=failing
+    )
+    outcome = await _run(parts, PLACE_FREE_QUERY)
     assert isinstance(outcome, SemanticOutcome)
     assert outcome.vector_spec.location is None
     assert outcome.lexical_spec is None
     assert failing.calls == ["Lakeview"]
+    dropped = [(r.field, r.reason) for r in _records(caplog, "parse_field_dropped")]
+    assert dropped == [("location_text", "not_geocodable")]
+
+    # As amended: the gazetteer fallback (S04-AC-54) supplies a place the query text names.
+    caplog.clear()
+    parts = make_branch(parse_script={POOL_QUERY: raw})
+    outcome = await _run(parts, POOL_QUERY)
+    assert isinstance(outcome, SemanticOutcome)
+    assert outcome.location_source == "gazetteer_fallback"
+    assert outcome.vector_spec.location is not None
+    first = parts.store.calls_to("vector_search")[0].arg
+    assert first.location.field == "geohash6"
+    assert set(first.location.values) == set(geohash.cell_and_neighbours(scn.STREET_G6))
+    assert outcome.lexical_spec is not None
+    assert outcome.lexical_spec.near == GeoCircle(
+        lat=scn.STREET_POINT[0], lng=scn.STREET_POINT[1], radius_m=2000
+    )
+    assert outcome.lexical_spec.name_text == "Dana"
     dropped = [(r.field, r.reason) for r in _records(caplog, "parse_field_dropped")]
     assert dropped == [("location_text", "not_geocodable")]
 
@@ -208,8 +233,8 @@ async def test_ac05_coarse_zip_and_not_geocodable() -> None:
     await _run(parts, "condo with a garage in 78734")
     first = parts.store.calls_to("vector_search")[0].arg
     assert first.location == LocationFilter(field="zip", values=("78734",))
-    atlantis = make_branch(parse_script={POOL_QUERY: {"location_text": "Atlantis"}})
-    await _run(atlantis, POOL_QUERY)
+    atlantis = make_branch(parse_script={PLACE_FREE_QUERY: {"location_text": "Atlantis"}})
+    await _run(atlantis, PLACE_FREE_QUERY)
     assert all(c.arg.location is None for c in atlantis.store.calls_to("vector_search"))
 
 

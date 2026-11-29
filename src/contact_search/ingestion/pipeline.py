@@ -38,6 +38,7 @@ from contact_search.domain.contracts import (
     SourceName,
 )
 from contact_search.domain.entity_resolution import deterministic_links, finalise, fuzzy_links
+from contact_search.domain.filters import first_place_mention
 from contact_search.domain.hashing import chunk_set_digest, content_hash
 from contact_search.domain.models import (
     CanonicalDocument,
@@ -270,20 +271,6 @@ def _geo_fields(match: GeoMatch | None) -> _Geo:
     return _Geo(match.zip, match.city, match.neighbourhood)
 
 
-def _first_mention(mentions: Sequence[GeoMatch]) -> GeoMatch | None:
-    """The rule place mention A7 tries: fine first, then coarse (Contracts 5, S02-Q17, S02-AC-41).
-
-    ``mentions`` is the scan result in text order. The first mention whose gazetteer precision is
-    ``"fine"`` (street or neighbourhood) wins; with none, the first coarse mention (city or zip)
-    wins; with no mentions, ``None``. Precision is read only from the ``GeoMatch`` the gazetteer
-    gave, never re-derived from ``kind`` or from text, and no mention is geocoded again.
-    """
-    for mention in mentions:
-        if mention.precision == "fine":
-            return mention
-    return mentions[0] if mentions else None
-
-
 def _distinct(values: Sequence[str]) -> list[str]:
     out: list[str] = []
     for value in values:
@@ -421,7 +408,7 @@ class _Run:
         self._stage = "resolve"
         match = await self._geocode(doc.doc_id, signals.addresses)
         if match is None:
-            match = _first_mention(mentions)
+            match = first_place_mention(mentions)
         if match is None:
             match = await self._geocode(doc.doc_id, zips)
         geo = _geo_fields(match)

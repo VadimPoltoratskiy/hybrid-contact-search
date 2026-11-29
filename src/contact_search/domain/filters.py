@@ -315,6 +315,21 @@ def location_filter(match: GeoMatch) -> LocationPlan | None:
     )
 
 
+def first_place_mention(mentions: Sequence[GeoMatch]) -> GeoMatch | None:
+    """The place mention to use: fine first, then coarse (Contracts 5, S02-AC-41, S04-AC-54).
+
+    ``mentions`` is the scan result in text order. The first mention whose gazetteer precision is
+    ``"fine"`` (street or neighbourhood) wins; with none, the first coarse mention (city or zip)
+    wins; with no mentions, ``None``. Precision is read only from the ``GeoMatch`` the gazetteer
+    gave, never re-derived from ``kind`` or from text, and no mention is geocoded again (S02-Q17).
+    One rule for the ingest geo step (A7) and the query-side gazetteer fallback (S04-AC-54).
+    """
+    for mention in mentions:
+        if mention.precision == "fine":
+            return mention
+    return mentions[0] if mentions else None
+
+
 # ---------------------------------------------------------------- explanation (S04-AC-32)
 
 

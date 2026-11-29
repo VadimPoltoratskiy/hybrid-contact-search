@@ -14,8 +14,10 @@ import pytest
 
 from contact_search.adapters.fake_models import HeuristicChatModel
 from contact_search.adapters.gazetteer import Gazetteer
+from contact_search.domain import filters
 from contact_search.domain.contracts import SourceName
 from contact_search.domain.models import ChunkDocument, GeocoderError, GeoMatch
+from contact_search.ingestion import pipeline
 from contact_search.ingestion.normalise import NormalisedRow, normalise
 from contact_search.ingestion.pipeline import RunOutcome
 from tests.fakes.ingest import (
@@ -474,3 +476,12 @@ async def test_s02_ac42_city_name_produces_no_link(
     assert ("find_by_geohash6", "brk_001", (SPARROW_WAY.geohash6,)) in directory.calls
     assert chunk.links == ()
     assert chunk.contact_ids == ()
+
+
+# ---------------------------------------------------------------- S02-AC-41 (P04f-T1)
+
+
+def test_s02_ac41_pipeline_uses_shared_fine_first_rule() -> None:
+    """One fine-first rule for ingestion (S02-AC-41) and the query fallback (S04-AC-54)."""
+    assert not hasattr(pipeline, "_first_mention")
+    assert pipeline.first_place_mention is filters.first_place_mention

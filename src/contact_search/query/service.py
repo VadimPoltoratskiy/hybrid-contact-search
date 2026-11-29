@@ -48,6 +48,7 @@ from contact_search.query.parse_cache import ParseCache
 from contact_search.query.semantic import (
     LEXICAL_LIMIT,
     Degraded,
+    LocationSource,
     SearchPlan,
     SemanticBranch,
     SemanticOutcome,
@@ -87,6 +88,7 @@ class _Run:
     scope: SecurityScope
     normalized: str
     filter: dict[str, object] | None
+    location_source: LocationSource | None
 
 
 def baseline_query(normalized: str) -> LexicalQuery:
@@ -127,6 +129,10 @@ def _plan_trace(plan: SearchPlan | None) -> dict[str, object] | None:
     if plan is None:
         return None
     return _filter_trace(plan.parsed, plan.location.vector if plan.location is not None else None)
+
+
+def _plan_source(plan: SearchPlan | None) -> LocationSource | None:
+    return plan.location_source if plan is not None else None
 
 
 class SearchService:
@@ -174,6 +180,7 @@ class SearchService:
         trace: dict[str, object] = {
             "scope": scope_as_dict(result.scope),
             "filter": result.filter,
+            "location_source": result.location_source,
             "relaxations": list(result.response.relaxations),
         }
         return ModeRun(response=result.response, trace=trace)
@@ -201,7 +208,13 @@ class SearchService:
                 results=(),
                 possible_new_leads=(),
             )
-            return _Run(response=empty, scope=scope, normalized=normalized, filter=None)
+            return _Run(
+                response=empty,
+                scope=scope,
+                normalized=normalized,
+                filter=None,
+                location_source=None,
+            )
 
         if mode == "semantic":
             return await self._semantic_only(scope, normalized, search_id, query_class)
@@ -212,7 +225,13 @@ class SearchService:
             response = await self._baseline(
                 scope, normalized, search_id, query_class, degraded=False
             )
-            return _Run(response=response, scope=scope, normalized=normalized, filter=None)
+            return _Run(
+                response=response,
+                scope=scope,
+                normalized=normalized,
+                filter=None,
+                location_source=None,
+            )
         return await self._hybrid(scope, normalized, search_id, query_class)
 
     async def _baseline(
@@ -284,7 +303,13 @@ class SearchService:
             lexical_fusion=choose_lexical_fusion(outcome.parsed, outcome.lexical_spec),
         )
         trace = _filter_trace(outcome.parsed, outcome.vector_spec.location)
-        return _Run(response=response, scope=scope, normalized=normalized, filter=trace)
+        return _Run(
+            response=response,
+            scope=scope,
+            normalized=normalized,
+            filter=trace,
+            location_source=outcome.location_source,
+        )
 
     async def _degraded(
         self, scope: SecurityScope, normalized: str, search_id: str, degraded: Degraded
@@ -296,6 +321,7 @@ class SearchService:
             scope=scope,
             normalized=normalized,
             filter=_plan_trace(degraded.plan),
+            location_source=_plan_source(degraded.plan),
         )
 
     async def _semantic_only(
@@ -313,11 +339,21 @@ class SearchService:
                 possible_new_leads=(),
             )
             return _Run(
-                response=empty, scope=scope, normalized=normalized, filter=_plan_trace(outcome.plan)
+                response=empty,
+                scope=scope,
+                normalized=normalized,
+                filter=_plan_trace(outcome.plan),
+                location_source=_plan_source(outcome.plan),
             )
         response = self._fuse(outcome, [], search_id, query_class)
         trace = _filter_trace(outcome.parsed, outcome.vector_spec.location)
-        return _Run(response=response, scope=scope, normalized=normalized, filter=trace)
+        return _Run(
+            response=response,
+            scope=scope,
+            normalized=normalized,
+            filter=trace,
+            location_source=outcome.location_source,
+        )
 
     def _fuse(
         self,

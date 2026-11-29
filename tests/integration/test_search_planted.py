@@ -24,7 +24,9 @@ import pytest
 import pytest_asyncio
 from pymongo.asynchronous.database import AsyncDatabase
 
+from contact_search.adapters.fake_models import HeuristicChatModel
 from contact_search.bootstrap.api import QueryServices, build_query_services, load_registry
+from contact_search.bootstrap.common import build_geocoder
 from contact_search.config import Settings
 from contact_search.domain.models import AuthContext, SearchResponse
 from contact_search.query.explain import ExplanationUnavailable, NotFound
@@ -255,4 +257,42 @@ async def test_s04_ac26_planted_possible_new_lead(planted: Planted) -> None:
             lead_docs = {_doc_id(lead.chunk_id) for lead in response.possible_new_leads}
             if not expected_docs & lead_docs:
                 problems.append(f"{case['case_id']}/{auth.user_id}: no expected lead")
+    assert problems == []
+
+
+# ---------------------------------------------------------------- S04-AC-55 (P04f-T4)
+
+
+async def test_s04_ac55_planted_location_only_found_without_model_location(
+    planted: Planted, e2e_db_name: str
+) -> None:
+    """Every parse is scripted without ``location_text``: the gazetteer fallback finds the place."""
+    p = planted
+    cases = p.cases("location_only")
+    assert cases, "the manifest must plant location_only cases"
+    settings = Settings(_env_file=None, db=e2e_db_name, data_dir=_data_dir())
+    today = date.fromisoformat(p.manifest["today"])
+    script: dict[str, Any] = {c["query"]: {"semantic_text": c["query"]} for c in cases}
+    services = build_query_services(
+        settings,
+        db=p.db,
+        today=today,
+        now=lambda: datetime.combine(today, datetime.now(UTC).time(), UTC),
+        chat=HeuristicChatModel(build_geocoder(settings), parse_script=script),
+    )
+    problems: list[str] = []
+    pairs = 0
+    for case in cases:
+        expected = set(case["expected_contact_ids"])
+        for auth in _visible_users(p, case):
+            pairs += 1
+            run = await services.search.run(auth, case["query"], "hybrid")
+            label = f"{case['case_id']}/{auth.user_id}"
+            if run.trace["location_source"] != "gazetteer_fallback":
+                problems.append(f"{label}: location_source {run.trace['location_source']!r}")
+            if not expected & {r.contact_id for r in run.response.results}:
+                problems.append(f"{label}: no expected contact")
+            problems += _evidence_problems(case["case_id"], auth.user_id, run.response)
+            problems += [f"{label}: {b}" for b in _out_of_scope(p, auth, run.response)]
+    assert pairs > 0
     assert problems == []

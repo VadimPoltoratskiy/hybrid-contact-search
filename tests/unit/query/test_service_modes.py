@@ -27,7 +27,12 @@ async def test_s04_ac46_modes() -> None:
     lexical = await h.search.run(scn.LEAD_A, POOL_QUERY, "lexical")
     assert h.model_calls() == 0
     assert h.store.calls_to("vector_search") == []
-    assert lexical.trace == {"scope": scope, "filter": None, "relaxations": []}
+    assert lexical.trace == {
+        "scope": scope,
+        "filter": None,
+        "location_source": None,
+        "relaxations": [],
+    }
     assert all(r.semantic_rank is None for r in lexical.response.results)
 
     semantic = await h.search.run(scn.LEAD_A, "Pedersen", "semantic")
@@ -47,6 +52,7 @@ async def test_s04_ac46_modes() -> None:
     via_search = await build_harness().search.search(scn.LEAD_A, FULL_QUERY)
     assert comparable(hybrid.response) == comparable(via_search)
     assert hybrid.trace["scope"] == scope
+    assert hybrid.trace["location_source"] == "model"
     assert hybrid.trace["relaxations"] == ["drop_timeframe", "widen_geohash5", "drop_features"]
     assert hybrid.trace["filter"] == {
         "name_fragment": None,

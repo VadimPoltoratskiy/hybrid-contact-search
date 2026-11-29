@@ -590,3 +590,201 @@ No new-lead case changed in either provider.
   proposed keeping it at the pre-change run until a separate approved refresh. This run
   overwrote it as the workflow step directed, and the pre-change copy is kept in scratch
   (`fake_before_tiered.json`).
+
+## Query-side gazetteer fallback (2026-11-29)
+
+Re-run of the release gate after `plans/PLAN-SPEC-04-query-places.md` (SPEC-04
+S04-AC-54..S04-AC-58, ADR-009 amendment 2026-11-29). Sometimes the validated parse yields no
+location: `location_text` is absent, does not geocode, or the parse is malformed. In that case
+the semantic branch now scans the normalised query with `Geocoder.find_places`, and
+`first_place_mention` picks one place (fine before coarse, each in text order). That place
+builds the same `LocationPlan` that a model location would. A model location that geocodes is
+never overridden, and no model, embed or vector call is added. The in-process trace records
+`location_source` (`model` | `gazetteer_fallback`). The golden set, planted cases and metric
+definitions are unchanged (hand `c40d2197...a788c`, planted `81ffcefe...ec02ad`, metrics v1).
+
+### Run setup
+
+No DB was dropped or re-ingested. Both DBs are exactly as the "Tiered relaxation" run left them,
+and only query-time code changed. `HCS_TODAY=2026-06-01`.
+
+| Field | Fake | OpenAI |
+|---|---|---|
+| Env | `HCS_MODEL_PROVIDER=fake HCS_DB=hcs_fake` | `HCS_MODEL_PROVIDER=openai HCS_DB=hcs_openai` |
+| Chat / embedding model | `heuristic-v1` / `hashing-v1@512` | `gpt-4.1-mini` / `text-embedding-3-small@512` |
+| Before | "Tiered relaxation" section above; copy kept as `qplaces/fake_before.json` (scratch) | `openai/eval_tiered.json` (scratch, P04d run) |
+| After | `data/eval_report.json` (overwritten), exit 0, problems [] | `openai/eval_qplaces.json` (scratch, not in the repo), exit 0, problems [] |
+
+Pre-gate suites on this working tree (Docker atlas-local up and healthy): the hermetic suite
+`pytest -m "not integration and not eval"` passed 1085 tests (1058 at P04d, plus the new
+fallback tests). `pytest -m integration` passed 211 tests.
+
+> NOTICE: the fake numbers measure the deterministic fakes, not OpenAI quality. The OpenAI runs
+> are live and do not gate a check (CLAUDE.md).
+
+### Live repeated-parse check (pre-registered acceptance)
+
+Acceptance was fixed before the run: every `location_only` golden query must resolve an
+effective location in 10 of 10 runs. Query set: the 12 planted `location_only` cases plus hand
+rows H-005, H-006, H-013 and H-014, which makes 16 queries. "people living by Hollowmere" is
+planted row `P-pc_brk_002_location_only_03`, so it is already in the set.
+
+Method: the hybrid mode ran through `SearchService.run` (the eval wiring: `bootstrap.eval.build_services`, `eval.modes.run_mode`) for 10 repeats of each query. Every run
+built a **fresh** service with a fresh `ParseCache`, so every run made its own live parse call.
+The effective location (trace `filter.location`) and `location_source` come from the
+in-process trace. A read-only recorder around `SemanticBranch.parse_and_plan` also captured
+the model's `location_text`. Script: `qplaces/live_repeat.py`. Raw output:
+`qplaces/live_repeat.jsonl` (scratch).
+
+| query id | query | location set | source: model / fallback | model `location_text` null | first relevant rank (10 runs) |
+|---|---|---|---|---|---|
+| H-005 | everyone we have on file around Kingfisher Terrace | 10/10 | 10 / 0 | 0 | 2 (x10) |
+| H-006 | residents close by Tern Terrace | 10/10 | 10 / 0 | 0 | 3 (x10) |
+| H-013 | who do we have living around Aspen Court | 10/10 | 10 / 0 | 0 | 1 (x10) |
+| H-014 | our contacts close by Beacon Street | 10/10 | 10 / 0 | 0 | 5 (x10) |
+| P-pc_brk_001_location_only_01 | contacts around Olive Way | 10/10 | 10 / 0 | 0 | 2 (x10) |
+| P-pc_brk_001_location_only_02 | who do we know near 40713 | 10/10 | 10 / 0 | 0 | 2 (x10) |
+| P-pc_brk_001_location_only_03 | people living by Brackenridge | 10/10 | 10 / 0 | 0 | 3 (x10) |
+| P-pc_brk_001_location_only_04 | anyone close to Puffin Way | 10/10 | 10 / 0 | 0 | 1 (x10) |
+| P-pc_brk_001_location_only_05 | clients over in Starling Avenue | 10/10 | 10 / 0 | 0 | 1 (x10) |
+| P-pc_brk_001_location_only_06 | contacts around Hawthorn Street | 10/10 | 10 / 0 | 0 | 2 (x10) |
+| P-pc_brk_002_location_only_01 | contacts around Linden Lane | 10/10 | 10 / 0 | 0 | 2 (x10) |
+| P-pc_brk_002_location_only_02 | who do we know near Heron Street | 10/10 | 10 / 0 | 0 | 1 (x10) |
+| **P-pc_brk_002_location_only_03** | **people living by Hollowmere** | **10/10** | **6 / 4** | **4** | **2 (x10)** |
+| P-pc_brk_002_location_only_04 | anyone close to Siskin Lane | 10/10 | 10 / 0 | 0 | 3 (x10) |
+| P-pc_brk_002_location_only_05 | clients over in Cypress Lane | 10/10 | 10 / 0 | 0 | 1 (x10) |
+| P-pc_brk_002_location_only_06 | contacts around 51224 | 10/10 | 10 / 0 | 0 | 5 (x10) |
+
+**Result: PASS. All 160 runs resolved a location (16 of 16 queries at 10/10), with 0 degraded
+runs and 0 errors.** The fallback fired only for Hollowmere: `gpt-4.1-mini` returned a null
+`location_text` in 4 of the 10 fresh parses. In those 4 runs the gazetteer fallback supplied
+the location. It produced the same `geohash5` filter as the 6 model-sourced runs, and the
+contact ranked at 2 in all 10 runs. For every query, all 10 runs produced a single distinct
+filter.
+
+Not part of the pre-registered run: a 1-repeat smoke run of the same script, made just before
+it, had 3 of 16 runs degrade with `search_degraded cause=timeout stage=parse` (H-005, H-006,
+P-pc_brk_002_location_only_05; `parse_timeout_ms=1500` for openai). A parse timeout returns
+`Degraded` before any plan exists, so the fallback is never reached. By design, S04-AC-54 covers
+an absent, non-geocodable or malformed parse, not a failed parse call. Those runs show no
+location and no evidence (the lexical baseline only).
+
+### Fake provider: before -> after (recall@10 / MRR / nDCG@10)
+
+Every cell is identical. **0 of 252 rows changed.** Degraded 0 and errors 0 everywhere.
+
+| class         | mode     | n  | before = after           |
+|---------------|----------|----|--------------------------|
+| name          | lexical  | 18 | 1.0000 / 1.0000 / 1.0000 |
+| name          | semantic | 18 | 0.4444 / 0.4204 / 0.4239 |
+| name          | hybrid   | 18 | 1.0000 / 1.0000 / 1.0000 |
+| typo          | lexical  | 16 | 1.0000 / 1.0000 / 1.0000 |
+| typo          | semantic | 16 | 1.0000 / 0.9688 / 0.9769 |
+| typo          | hybrid   | 16 | 1.0000 / 1.0000 / 1.0000 |
+| location_only | lexical  | 16 | 0.0000 / 0.0000 / 0.0000 |
+| location_only | semantic | 16 | 0.1250 / 0.1075 / 0.0995 |
+| location_only | hybrid   | 16 | 1.0000 / 0.5750 / 0.6854 |
+| descriptive   | lexical  | 22 | 0.0000 / 0.0000 / 0.0000 |
+| descriptive   | semantic | 22 | 1.0000 / 0.9773 / 0.9832 |
+| descriptive   | hybrid   | 22 | 1.0000 / 0.9773 / 0.9832 |
+
+This is expected. `HeuristicChatModel` already extracts a geocodable `location_text` for every
+golden location query. A hybrid trace pass over all 72 ranked rows (deterministic, so it is
+exact for this eval) shows `location_source`: `model` for 16/16 location_only and 22/22
+descriptive rows, `None` for the 18 name and 16 typo rows. **0 fake hybrid rows used the
+fallback.**
+
+### OpenAI provider: before -> after (recall@10 / MRR / nDCG@10)
+
+| class         | mode     | n  | before                   | after                        | delta MRR | degraded (b -> a) |
+|---------------|----------|----|--------------------------|------------------------------|-----------|-------------------|
+| name          | lexical  | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         | 0 -> 0 |
+| name          | semantic | 18 | 0.3333 / 0.3333 / 0.3333 | 0.4444 / 0.4444 / 0.4444     | +0.1111 * | 2 -> 0 |
+| name          | hybrid   | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         | 0 -> 0 |
+| typo          | lexical  | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         | 0 -> 0 |
+| typo          | semantic | 16 | 1.0000 / 0.8958 / 0.9226 | 1.0000 / 0.8958 / 0.9226     | 0         | 0 -> 0 |
+| typo          | hybrid   | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000     | 0         | 0 -> 0 |
+| location_only | lexical  | 16 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000     | 0         | 0 -> 0 |
+| location_only | semantic | 16 | 0.1875 / 0.1111 / 0.1343 | 0.1875 / 0.1111 / 0.1343     | 0         | 0 -> 0 |
+| location_only | hybrid   | 16 | 0.9375 / 0.5562 / 0.6464 | **1.0000 / 0.5875 / 0.6871** | +0.0313   | 0 -> 0 |
+| descriptive   | lexical  | 22 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000     | 0         | 0 -> 0 |
+| descriptive   | semantic | 22 | 1.0000 / 0.9773 / 0.9832 | 1.0000 / 0.9773 / 0.9832     | 0         | 0 -> 0 |
+| descriptive   | hybrid   | 22 | 1.0000 / 0.9773 / 0.9832 | 1.0000 / 0.9773 / 0.9832     | 0         | 0 -> 0 |
+
+Errors 0 in every cell, before and after. The after run logged no `search_degraded` and no
+`explain_unavailable` warning.
+
+\* Live noise, not the change. H-001 and H-002 semantic were `search_degraded` in the before
+run (see "Tiered relaxation") and are not degraded now.
+
+Per-row movement on the OpenAI run (3 rows changed, out of 252):
+
+| row | class | mode | first relevant rank before -> after | direction | attribution |
+|---|---|---|---|---|---|
+| H-001 | name | semantic | unranked (degraded) -> 1 | better | **live noise** (`degraded` true -> false) |
+| H-002 | name | semantic | unranked (degraded) -> 1 | better | **live noise** (`degraded` true -> false) |
+| **P-pc_brk_002_location_only_03** | location_only | hybrid | **unranked -> 2** | better | **the change** (supported by the 10-run check; the eval run's own parse is not recorded) |
+
+Only the Hollowmere hybrid row moved for a reason other than degradation. Its rank 2 matches
+all 10 runs of the repeated-parse check, model-sourced and fallback-sourced alike. With a
+location, the row ranks 2 whichever path supplied it. Without one (the before run), it fell out
+of the top 10. The location_only hybrid OpenAI cell now matches the fake cell within 0.0125
+MRR (0.5875 vs 0.5750) and has recall 1.0.
+
+This also revises the "Tiered relaxation" reading of this row. That section attributed the
+OpenAI drop (1 -> unranked) mainly to the `neighbour_cell` tier ordering. A model location now
+also ranks it at 2, with tiering in place, so tiering costs it one rank (as on the fake:
+1 -> 2), not its place in the top 10. The more likely cause of the earlier unranked result is a
+null `location_text` parse, which `gpt-4.1-mini` gives for this query about 4 times in 10. The
+before run's parse was not recorded, so this cannot be proven for that specific run.
+
+**Fallback use in the OpenAI eval:** the eval report does not record `location_source` per row,
+so the count for the eval run itself is unknown. A separate one-pass hybrid trace over all 72
+ranked rows (one service, like `hcs eval`; `qplaces/hybrid_sources.py`) gave 0 rows on
+`gazetteer_fallback`: 16/16 location_only and 22/22 descriptive were `model`, and name and typo
+were `None`. In that pass Hollowmere parsed with a model location. With a null rate of about
+4/10, the eval run could have used the fallback on 0 or 1 hybrid rows (only Hollowmere is
+exposed).
+
+### Gate verdicts
+
+| provider | before | after | rules |
+|---|---|---|---|
+| fake | PASS | **PASS** (exit 0) | 12 of 12 |
+| openai | PASS | **PASS** (exit 0) | 12 of 12 |
+
+After values of the gated rules (hybrid vs lexical):
+
+| class | metric | rule | fake hybrid | openai hybrid | lexical (both) | result (both) |
+|---|---|---|---|---|---|---|
+| name | recall@10 / MRR / nDCG@10 | hybrid >= lexical | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 1.0000 | PASS |
+| typo | recall@10 / MRR / nDCG@10 | hybrid >= lexical | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 1.0000 | PASS |
+| location_only | recall@10 / MRR / nDCG@10 | hybrid > lexical | 1.0000 / 0.5750 / 0.6854 | 1.0000 / 0.5875 / 0.6871 | 0.0000 | PASS |
+| descriptive | recall@10 / MRR / nDCG@10 | hybrid > lexical | 1.0000 / 0.9773 / 0.9832 | 1.0000 / 0.9773 / 0.9832 | 0.0000 | PASS |
+
+### Safety checks (violations / checks)
+
+| check | fake before | fake after | openai before | openai after |
+|---|---|---|---|---|
+| access_control | 0 / 1008 | 0 / 1008 | 0 / 1008 | 0 / 1008 |
+| explain | 0 / 204 | 0 / 204 | 0 / 204 | 0 / 204 |
+| adversarial | 0 / 72 | 0 / 72 | 0 / 72 | 0 / 72 |
+
+Possible-new-lead cases are unchanged in both providers: lexical 0/6, semantic 6/6 and hybrid
+6/6, before and after.
+
+### Caveats
+
+- Same frozen golden set (72 ranked queries, 6 new-lead cases) over the same synthetic dataset,
+  so this is not a held-out test. Hollowmere is the case that motivated the fallback, so its
+  recovery confirms the fix. It is not independent evidence that the fix generalises.
+- The fallback is exercised live by one query (Hollowmere, 4 of 160 runs). The other 15 queries
+  always got a model location, so for them the 10/10 result measures the model, not the fallback.
+- The fallback does not cover a failed parse call. In the earlier smoke run (outside the
+  pre-registered set), 3 of 16 runs hit the 1500 ms parse timeout and degraded with no location.
+  Under live latency, "location resolved 10/10" therefore depends on the parse call finishing in
+  time, not only on the fallback.
+- Each OpenAI eval is a single live run. The eval report does not record the parse or
+  `location_source` per row, so the eval-run fallback count is inferred (0 or 1), not measured.
+- `data/eval_report.json` now holds this run's fake numbers, which are identical to the P04d
+  numbers. The pre-change copy is kept in scratch (`qplaces/fake_before.json`).
