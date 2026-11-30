@@ -2,9 +2,13 @@
 # runs in its own shell, so the e2e recipe is one logical line joined with backslashes.
 SHELL := /bin/bash
 
-.PHONY: sync lint format typecheck test check atlas-up atlas-down atlas-reset test-integration e2e
+.PHONY: hooks sync lint format typecheck test check atlas-up atlas-down atlas-reset test-integration e2e
 
-sync:
+hooks:
+	chmod +x .githooks/pre-commit
+	git config core.hooksPath .githooks
+
+sync: hooks
 	uv sync --locked
 
 lint:

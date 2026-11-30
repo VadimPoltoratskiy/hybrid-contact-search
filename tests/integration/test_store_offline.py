@@ -32,11 +32,12 @@ from contact_search.adapters.mongo.indexes import (
     definitions_match,
     desired_definition,
     load_definitions,
+    read_vector_dims,
     vector_dims,
     wait_for_search_service,
     wait_ready,
 )
-from contact_search.adapters.mongo.ingest_store import store_errors
+from contact_search.adapters.mongo.ingest_store import MongoIngestStore, store_errors
 from contact_search.adapters.mongo.seed import parse_contacts
 from contact_search.domain import geohash
 from contact_search.domain.models import StoreError, StoreUnavailable
@@ -657,3 +658,230 @@ def test_s03_ac16_parse_contacts_valid_row_shape_and_duplicates() -> None:
     assert parsed.read_by_tenant == {"brk_001": 3, "brk_002": 1}
     assert parsed.rejected_by_tenant == {"brk_001": 1}
     assert parsed.seen_ids_by_tenant == {"brk_001": ["c_1", "c_1", "c_2"], "brk_002": ["c_3"]}
+
+
+# ---------------------------------------------------------------- S03-AC-28
+
+
+def _desired_pair(dims: int = 512) -> tuple[dict[str, Any], dict[str, Any]]:
+    base = _base()
+    search = desired_definition("contacts_search", base["contacts_search"], dims=dims)
+    vec = desired_definition("contact_chunks_vec", base["contact_chunks_vec"], dims=dims)
+    return search, vec
+
+
+def _stale_search(status: str) -> dict[str, Any]:
+    search, _vec = _desired_pair()
+    return _listed("contacts_search", _server_search_definition(search), status)
+
+
+def _stale_vec(status: str, dims: int = 512) -> dict[str, Any]:
+    _search, vec = _desired_pair(dims)
+    return _listed("contact_chunks_vec", _server_vector_definition(vec), status)
+
+
+def _writes(*colls: ScriptedCollection) -> list[tuple[str, Any]]:
+    return [c for coll in colls for c in coll.calls if c[0] != "list"]
+
+
+async def _assert_stale_then_gone_creates_both(status: str) -> None:
+    stale_search, stale_vec = _stale_search(status), _stale_vec(status)
+    # Listed for the initial read and one poll, then gone.
+    contacts = ScriptedCollection("contacts", [[stale_search], [stale_search], []])
+    chunks = ScriptedCollection("contact_chunks", [[stale_vec], [stale_vec], []])
+    db = ScriptedDb(contacts=contacts, contact_chunks=chunks)
+    clock = FakeClock()
+
+    result = await apply_indexes(
+        db, _base(), dims=512, db_name="hcs_test_offline", sleep=clock.sleep, clock=clock
+    )
+
+    assert result == [
+        ("contacts", "contacts_search", "created"),
+        ("contact_chunks", "contact_chunks_vec", "created"),
+    ]
+    assert contacts.calls == [
+        ("list", "contacts_search"),
+        ("list", "contacts_search"),
+        ("list", "contacts_search"),
+        ("create", "contacts_search"),
+    ]
+    assert chunks.calls == [
+        ("list", "contact_chunks_vec"),
+        ("list", "contact_chunks_vec"),
+        ("list", "contact_chunks_vec"),
+        ("create", "contact_chunks_vec"),
+    ]
+    assert all(c[0] not in {"update", "drop"} for c in contacts.calls + chunks.calls)
+    assert clock.sleeps
+    assert sum(clock.sleeps) < 120
+
+
+async def test_s03_ac28_does_not_exist_then_gone_creates_both() -> None:
+    await _assert_stale_then_gone_creates_both("DOES_NOT_EXIST")
+
+
+async def test_s03_ac28_deleting_then_gone_creates() -> None:
+    await _assert_stale_then_gone_creates_both("DELETING")
+
+
+@pytest.mark.parametrize("status", ["DOES_NOT_EXIST", "DELETING"])
+async def test_s03_ac28_stale_vec_other_dims_no_refusal(status: str) -> None:
+    stale256 = _stale_vec(status, dims=256)
+    assert vector_dims(stale256["latestDefinition"]) == 256
+    contacts = ScriptedCollection("contacts", [[]])
+    chunks = ScriptedCollection("contact_chunks", [[stale256], []])
+    db = ScriptedDb(contacts=contacts, contact_chunks=chunks)
+    clock = FakeClock()
+
+    result = await apply_indexes(
+        db, _base(), dims=512, db_name="hcs_test_offline", sleep=clock.sleep, clock=clock
+    )
+
+    assert result == [
+        ("contacts", "contacts_search", "created"),
+        ("contact_chunks", "contact_chunks_vec", "created"),
+    ]
+    assert _writes(chunks) == [("create", "contact_chunks_vec")]
+
+
+@pytest.mark.parametrize("status", ["DOES_NOT_EXIST", "DELETING"])
+async def test_s03_ac28_ingest_guard_reads_stale_as_missing(status: str) -> None:
+    stale256 = _stale_vec(status, dims=256)
+    chunks = ScriptedCollection("contact_chunks", [[stale256]])
+    db = ScriptedDb(
+        contact_chunks=chunks,
+        ingest_state=ScriptedCollection("ingest_state", [[]]),
+        dead_letter=ScriptedCollection("dead_letter", [[]]),
+    )
+
+    assert await read_vector_dims(db) is None
+    store = MongoIngestStore(db, embed_dims=512)
+    assert await store.vector_index_dimensions() is None
+    assert chunks.calls == [("list", "contact_chunks_vec"), ("list", "contact_chunks_vec")]
+
+    live = ScriptedCollection("contact_chunks", [[_stale_vec("READY", dims=256)]])
+    assert await read_vector_dims(ScriptedDb(contact_chunks=live)) == 256
+
+
+async def test_s03_ac28_still_listed_after_limit_raises() -> None:
+    contacts = ScriptedCollection("contacts", [[_stale_search("DOES_NOT_EXIST")]])
+    chunks = ScriptedCollection("contact_chunks", [[_stale_vec("DOES_NOT_EXIST")]])
+    db = ScriptedDb(contacts=contacts, contact_chunks=chunks)
+    clock = FakeClock()
+
+    with pytest.raises(IndexNotReady) as info:
+        await apply_indexes(
+            db, _base(), dims=512, db_name="hcs_test_offline", sleep=clock.sleep, clock=clock
+        )
+
+    assert info.value.index == "contacts_search"
+    assert info.value.status == "DOES_NOT_EXIST"
+    assert "contacts_search" in info.value.message()
+    assert "DOES_NOT_EXIST" in info.value.message()
+    assert clock.now >= 120
+    assert _writes(contacts, chunks) == []
+
+
+class _RaceOnce(ScriptedCollection):
+    """The first ``create_search_index`` reports code 68; later ones succeed."""
+
+    async def create_search_index(self, model: Any) -> str:
+        self.calls.append(("create", model.document["name"]))
+        if sum(1 for c in self.calls if c[0] == "create") == 1:
+            raise OperationFailure("Index already exists", code=68)
+        return str(model.document["name"])
+
+
+async def test_s03_ac28_create_race_after_stale_rereads() -> None:
+    search, _vec = _desired_pair()
+    live = _listed("contacts_search", _server_search_definition(search))
+    stale = _stale_search("DOES_NOT_EXIST")
+    clock = FakeClock()
+
+    # Stale, then gone, then (after the 68) a live READY matching entry: unchanged.
+    contacts = _RaceOnce("contacts", [[stale], [], [live]])
+    chunks = ScriptedCollection("contact_chunks", [[_stale_vec("READY")]])
+    db = ScriptedDb(contacts=contacts, contact_chunks=chunks)
+    result = await apply_indexes(db, _base(), dims=512, db_name="x", sleep=clock.sleep, clock=clock)
+    assert result[0] == ("contacts", "contacts_search", "unchanged")
+    assert contacts.calls == [
+        ("list", "contacts_search"),
+        ("list", "contacts_search"),
+        ("create", "contacts_search"),
+        ("list", "contacts_search"),
+    ]
+
+    # Stale, gone, 68, re-read stale again, gone, retry create succeeds: created.
+    contacts = _RaceOnce("contacts", [[stale], [], [stale], []])
+    chunks = ScriptedCollection("contact_chunks", [[_stale_vec("READY")]])
+    db = ScriptedDb(contacts=contacts, contact_chunks=chunks)
+    result = await apply_indexes(db, _base(), dims=512, db_name="x", sleep=clock.sleep, clock=clock)
+    assert result[0] == ("contacts", "contacts_search", "created")
+    assert contacts.calls == [
+        ("list", "contacts_search"),
+        ("list", "contacts_search"),
+        ("create", "contacts_search"),
+        ("list", "contacts_search"),
+        ("list", "contacts_search"),
+        ("create", "contacts_search"),
+    ]
+    assert all(c[0] not in {"update", "drop"} for c in contacts.calls)
+
+
+async def test_s03_ac28_create_race_second_68_raises_last_status() -> None:
+    class AlwaysRace(ScriptedCollection):
+        async def create_search_index(self, model: Any) -> str:
+            self.calls.append(("create", model.document["name"]))
+            raise OperationFailure("Index already exists", code=68)
+
+    stale = _stale_search("DELETING")
+    contacts = AlwaysRace("contacts", [[], [stale], []])
+    chunks = ScriptedCollection("contact_chunks", [[_stale_vec("READY")]])
+    db = ScriptedDb(contacts=contacts, contact_chunks=chunks)
+    clock = FakeClock()
+    with pytest.raises(IndexNotReady) as info:
+        await apply_indexes(db, _base(), dims=512, db_name="x", sleep=clock.sleep, clock=clock)
+    assert info.value.index == "contacts_search"
+    assert info.value.status == "DELETING"
+    assert [c[0] for c in contacts.calls].count("create") == 2
+
+
+@pytest.mark.parametrize("status", ["PENDING", "BUILDING", "READY", "STALE", "FAILED"])
+async def test_s03_ac28_other_statuses_unchanged(status: str) -> None:
+    contacts = ScriptedCollection("contacts", [[_stale_search(status)]])
+    chunks = ScriptedCollection("contact_chunks", [[_stale_vec(status)]])
+    db = ScriptedDb(contacts=contacts, contact_chunks=chunks)
+    clock = FakeClock()
+    result = await apply_indexes(db, _base(), dims=512, db_name="x", sleep=clock.sleep, clock=clock)
+    assert [r[2] for r in result] == ["unchanged", "unchanged"]
+    assert _writes(contacts, chunks) == []
+    assert clock.sleeps == []
+
+    contacts = ScriptedCollection("contacts", [[]])
+    chunks = ScriptedCollection("contact_chunks", [[_stale_vec(status, dims=256)]])
+    db = ScriptedDb(contacts=contacts, contact_chunks=chunks)
+    with pytest.raises(DimensionMismatch) as info:
+        await apply_indexes(db, _base(), dims=512, db_name="x", sleep=clock.sleep, clock=clock)
+    assert info.value.index_dims == 256
+    assert _writes(contacts, chunks) == []
+
+
+async def test_s03_ac28_missing_status_is_not_stale() -> None:
+    entry = _stale_vec("READY", dims=256)
+    del entry["status"]
+    chunks = ScriptedCollection("contact_chunks", [[entry]])
+    db = ScriptedDb(contacts=ScriptedCollection("contacts", [[]]), contact_chunks=chunks)
+    with pytest.raises(DimensionMismatch):
+        await apply_indexes(db, _base(), dims=512, db_name="x")
+    assert await read_vector_dims(db) == 256
+
+
+async def test_s03_ac28_wait_ready_semantics_kept() -> None:
+    clock = FakeClock()
+    coll = ScriptedCollection("contacts", [[_stale_search("DOES_NOT_EXIST")], []])
+    with pytest.raises(IndexNotReady) as info:
+        await wait_ready(coll, "contacts_search", timeout_s=3, sleep=clock.sleep, clock=clock)
+    assert info.value.status == "MISSING"
+    assert all(c[0] == "list" for c in coll.calls)
+    assert len(coll.calls) > 1

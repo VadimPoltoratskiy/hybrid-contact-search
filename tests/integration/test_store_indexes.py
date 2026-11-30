@@ -1,6 +1,7 @@
 """SPEC-03 T1 against atlas-local: definitions, managed collections, idempotent apply,
 the dimension refusal and the startup probe (S03-AC-1..6, S03-AC-9)."""
 
+import asyncio
 import copy
 import time
 from collections.abc import AsyncIterator, Callable
@@ -61,6 +62,8 @@ WRITE_COMMANDS = {
     "drop",
 }
 SEARCH_INDEX_COMMANDS = {"createSearchIndexes", "updateSearchIndex", "dropSearchIndex"}
+_DROP_WINDOW_S = 10.0
+_DROP_POLL_S = 0.02
 
 
 class Recorder(CommandListener):
@@ -395,6 +398,55 @@ async def test_s03_ac6_dimension_change_refused_index_untouched(env: Env) -> Non
     after = await _listed(env.db, "contact_chunks", "contact_chunks_vec")
     assert vector_dims(after["latestDefinition"]) == 512
     assert after["id"] == before["id"]
+
+
+# ---------------------------------------------------------------- S03-AC-28
+
+
+async def test_s03_ac28_drop_database_then_immediate_apply_creates_both(env: Env) -> None:
+    base = _base()
+    await _apply(env, base)
+    await _wait_both(env, base)
+    old_ids = {
+        name: (await _listed(env.db, coll, name))["id"]
+        for coll, name, _k in indexes.MANAGED_SEARCH_INDEXES
+    }
+
+    await env.db.client.drop_database(env.name)
+    await ensure_collections(env.db)
+    # For up to ~0.2 s after dropDatabase, atlas-local 8.0.38 may still list the dropped index
+    # as READY and queryable under its old id (seen 2026-11-30); S03-Q12 keeps READY as is, so
+    # step past that window only. DOES_NOT_EXIST / DELETING / gone are left for apply.
+    seen: dict[str, list[str]] = {name: [] for name in old_ids}
+    deadline = time.monotonic() + _DROP_WINDOW_S
+    while True:
+        old_ready = False
+        for coll, name, _k in indexes.MANAGED_SEARCH_INDEXES:
+            docs = await (await env.db[coll].list_search_indexes(name)).to_list()
+            state = str(docs[0].get("status")) if docs else "gone"
+            if not seen[name] or seen[name][-1] != state:
+                seen[name].append(state)
+            old_ready = old_ready or any(
+                d.get("id") == old_ids[name] and d.get("status") == "READY" for d in docs
+            )
+        if not old_ready or time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(_DROP_POLL_S)
+    print(f"S03-AC-28 listing after drop: {seen}")  # timing-dependent, logged only
+    env.recorder.clear()
+
+    result = await apply_indexes(env.db, base, dims=512, db_name=env.name)
+
+    assert result == [
+        ("contacts", "contacts_search", "created"),
+        ("contact_chunks", "contact_chunks_vec", "created"),
+    ]
+    assert "createSearchIndexes" in env.recorder.on("contacts")
+    assert "createSearchIndexes" in env.recorder.on("contact_chunks")
+    assert not {"updateSearchIndex", "dropSearchIndex"} & set(env.recorder.names())
+    await _wait_both(env, base)
+    for coll, name, _k in indexes.MANAGED_SEARCH_INDEXES:
+        assert (await _listed(env.db, coll, name))["id"] != old_ids[name]
 
 
 # ---------------------------------------------------------------- S03-AC-9

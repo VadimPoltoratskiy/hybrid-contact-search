@@ -72,5 +72,5 @@ Outside the Workflow, `/implement <plan>` (`.claude/commands/implement.md`) runs
 
 - Artifacts: `specs/`, `plans/`, `verifications/`, `docs/adr/ADR-0NN-<slug>.md`, `docs/constitution.md`, `docs/INSIGHTS.md`.
 - Hermetic by default: `HCS_MODEL_PROVIDER=fake`; unit tests have no sockets and never import `openai` (TEST-01).
-- Only the main session commits (checkpoint commits after a green wave). No agent pushes.
+- Only the main session commits (checkpoint commits after a green wave). No agent pushes. Every commit passes the git pre-commit hook (`.githooks/pre-commit`, enabled by `make hooks` once per clone); never `--no-verify`.
 - Skills each role preloads: see `.claude/skills/README.md`.

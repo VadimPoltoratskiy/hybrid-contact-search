@@ -34,8 +34,9 @@ spec -> plan -> plan review -> implementer waves -> plan-verifier || architectur
 
 ```bash
 uv sync
+make hooks                                          # once per clone: enables the git pre-commit gate (core.hooksPath=.githooks)
 docker compose up -d --wait                         # atlas-local; required only for -m integration
-uv run pytest -m "not integration and not eval"     # hermetic suite (the commit gate runs this)
+uv run pytest -m "not integration and not eval"     # hermetic suite (the git pre-commit hook runs this)
 uv run pytest -m integration                        # needs Docker Atlas
 uv run pytest --collect-only -q -k ac03             # check that an AC has tests
 uv run ruff check src tests && uv run ruff format src tests
@@ -50,8 +51,10 @@ uv run hcs eval --modes lexical,semantic,hybrid --gate
 make e2e                                            # full BLUEPRINT verification sequence
 ```
 
-The commit gate hook (`.claude/hooks/pretooluse-commit-gate.mjs`) blocks `git commit` until ruff
-check, ruff format --check, lint-imports, mypy and the hermetic pytest suite all pass.
+The commit gate is the git pre-commit hook `.githooks/pre-commit`, enabled by `make hooks` (also
+run by `make sync`). When staged changes touch `src/`, `tests/`, `pyproject.toml` or `uv.lock`, it
+runs ruff check, ruff format --check, lint-imports, mypy and the hermetic pytest suite with
+`HCS_MODEL_PROVIDER=fake`, for every committer including Workflow subagents.
 
 ## Layer rules (detail: `python-architecture` skill)
 
@@ -100,4 +103,4 @@ Also see the `mongodb-atlas-search`, `langchain-openai-adapters` and `security` 
 
 - Never push.
 - Commit only at approved checkpoints, after a wave passes its gate. `/implement` and the agents never commit.
-- Never bypass the commit gate (no `--no-verify`).
+- The commit gate is the git pre-commit hook; run `make hooks` once per clone. Never bypass it: no `--no-verify` / `-n`, no `-c core.hooksPath=...` override.

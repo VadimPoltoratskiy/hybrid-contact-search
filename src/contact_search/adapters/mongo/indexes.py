@@ -8,7 +8,10 @@ fixed here (``MANAGED_SEARCH_INDEXES``).
 - ``apply_indexes`` is idempotent: a missing index is created, a matching one is left alone, a
   changed ``contacts_search`` is updated in place, and a changed ``contact_chunks_vec`` is
   dropped and recreated under the same name (ADR-008 "Decision update (2026-11-29)"). A
-  ``numDimensions`` change is refused before any search-index write (D14).
+  ``numDimensions`` change is refused before any search-index write (D14). A listed entry with
+  status ``DOES_NOT_EXIST`` or ``DELETING`` (stale, e.g. right after ``dropDatabase``) counts as
+  absent: apply waits until it leaves the listing, then creates it, and its ``numDimensions``
+  is never compared (S03-AC-28).
 - ``ensure_collections`` adds the four ``contact_chunks`` place indexes (``tenant_geohash6``,
   ``tenant_geohash5``, ``tenant_zip``, ``tenant_city``) that serve the degraded place chunk
   query; a plain index whose key pattern already exists under any name is left alone
@@ -133,6 +136,13 @@ _PROBE_CHUNKS: Final = 5
 _PROBE_LIMIT: Final = 20
 _PROBE_CANDIDATES: Final = 200
 _PROBE_POLL_S: Final = 0.25
+
+# Listed statuses of a search index that no longer exists (S03-AC-28, S03-Q12). Only these two:
+# PENDING, BUILDING, READY, STALE, FAILED and a missing status keep today's behaviour.
+_STALE_STATUSES: Final = frozenset({"DOES_NOT_EXIST", "DELETING"})
+_GONE_AFTER_DROP: Final = "still listed after drop"
+_GONE_STALE: Final = "stale entry still listed"
+_CREATE_RACE: Final = "create reported an existing index"
 
 
 # ---------------------------------------------------------------- exceptions
@@ -323,6 +333,15 @@ def vector_dims(latest: object) -> int | None:
 # ---------------------------------------------------------------- listing helpers
 
 
+def _is_stale(doc: Mapping[str, Any]) -> bool:
+    """``True`` for a listed entry of an index that is gone or going (S03-AC-28)."""
+    return str(doc.get("status") or "") in _STALE_STATUSES
+
+
+def _status(doc: Mapping[str, Any]) -> str:
+    return str(doc.get("status") or "UNKNOWN")
+
+
 async def _list_index(coll: Collection, name: str) -> Doc | None:
     """The listed search index ``name``; ``None`` when it or the collection is missing."""
     try:
@@ -340,10 +359,12 @@ async def _list_index(coll: Collection, name: str) -> Doc | None:
 async def read_vector_dims(db: Database) -> int | None:
     """Server ``numDimensions`` of ``contact_chunks_vec``; ``None`` if the index is missing.
 
-    Read-only: its first (and only) command is the ``$listSearchIndexes`` aggregate.
+    A stale listed entry (status ``DOES_NOT_EXIST`` or ``DELETING``) also counts as missing, so
+    the ingest guard refuses with the missing-index hint, never a dimension mismatch
+    (S03-AC-28). Read-only: its first (and only) command is the ``$listSearchIndexes`` aggregate.
     """
     doc = await _list_index(db["contact_chunks"], VECTOR_INDEX)
-    if doc is None:
+    if doc is None or _is_stale(doc):
         return None
     return vector_dims(doc.get("latestDefinition"))
 
@@ -460,17 +481,35 @@ async def wait_for_search_service(
 
 
 async def _wait_gone(
-    coll: Collection, name: str, *, timeout_s: float, poll_s: float, sleep: Sleep, clock: Clock
+    coll: Collection,
+    name: str,
+    *,
+    timeout_s: float,
+    poll_s: float,
+    sleep: Sleep,
+    clock: Clock,
+    reason: str,
 ) -> None:
+    """Poll until ``name`` leaves the listing; at the deadline raise with the last status."""
     deadline = clock() + timeout_s
     while True:
         doc = await _list_index(coll, name)
         if doc is None:
             return
         if clock() >= deadline:
-            status = str(doc.get("status") or "UNKNOWN")
-            raise IndexNotReady(name, status, "still listed after drop")
+            raise IndexNotReady(name, _status(doc), reason)
         await sleep(poll_s)
+
+
+async def _create(coll: Collection, name: str, kind: SearchKind, desired: dict[str, Any]) -> bool:
+    """Create the index; ``False`` when the server reports it already exists (code 68)."""
+    try:
+        await coll.create_search_index(SearchIndexModel(definition=desired, name=name, type=kind))
+    except OperationFailure as exc:
+        if exc.code != _INDEX_ALREADY_EXISTS:
+            raise
+        return False
+    return True
 
 
 async def _apply_one(
@@ -485,19 +524,28 @@ async def _apply_one(
     sleep: Sleep,
     clock: Clock,
 ) -> ApplyStatus:
+    async def wait_gone(reason: str) -> None:
+        await _wait_gone(
+            coll, name, timeout_s=timeout_s, poll_s=poll_s, sleep=sleep, clock=clock, reason=reason
+        )
+
+    if existing is not None and _is_stale(existing):
+        # A stale entry is absent (S03-AC-28): never "unchanged", never updated or dropped.
+        await wait_gone(_GONE_STALE)
+        existing = None
     if existing is None:
-        try:
-            await coll.create_search_index(
-                SearchIndexModel(definition=desired, name=name, type=kind)
-            )
+        if await _create(coll, name, kind, desired):
             return "created"
-        except OperationFailure as exc:
-            if exc.code != _INDEX_ALREADY_EXISTS:
-                raise
         # Lost a create race: re-read and treat the index as existing.
         existing = await _list_index(coll, name)
         if existing is None:
-            raise IndexNotReady(name, "MISSING", "create reported an existing index")
+            raise IndexNotReady(name, "MISSING", _CREATE_RACE)
+        if _is_stale(existing):
+            last_status = _status(existing)
+            await wait_gone(_GONE_STALE)
+            if await _create(coll, name, kind, desired):
+                return "created"
+            raise IndexNotReady(name, last_status, _CREATE_RACE)
     if definitions_match(desired, existing.get("latestDefinition")):
         return "unchanged"
     if kind == "search":
@@ -505,7 +553,7 @@ async def _apply_one(
         return "updated"
     # atlas-local rejects update_search_index on vectorSearch (ADR-008 decision update).
     await coll.drop_search_index(name)
-    await _wait_gone(coll, name, timeout_s=timeout_s, poll_s=poll_s, sleep=sleep, clock=clock)
+    await wait_gone(_GONE_AFTER_DROP)
     await coll.create_search_index(SearchIndexModel(definition=desired, name=name, type=kind))
     return "updated"
 
@@ -524,7 +572,9 @@ async def apply_indexes(
     """Create, keep or update both managed search indexes; ``contacts_search`` first.
 
     Raises ``DimensionMismatch`` before any search-index write when the existing vector index
-    has other dimensions (S03-AC-6). Never drops ``contacts_search`` or unmanaged indexes.
+    has other dimensions (S03-AC-6). Never drops ``contacts_search`` or unmanaged indexes. A
+    stale listed entry (``DOES_NOT_EXIST`` / ``DELETING``) is never dimension-checked; it is
+    waited out (``timeout_s``) and then created (S03-AC-28).
     """
     desired = {
         name: desired_definition(name, definitions[name], dims=dims)
@@ -534,7 +584,7 @@ async def apply_indexes(
         name: await _list_index(db[coll], name) for coll, name, _k in MANAGED_SEARCH_INDEXES
     }
     vec = existing[VECTOR_INDEX]
-    if vec is not None:
+    if vec is not None and not _is_stale(vec):
         index_dims = vector_dims(vec.get("latestDefinition"))
         if index_dims != dims:
             raise DimensionMismatch(index_dims, dims, db_name)

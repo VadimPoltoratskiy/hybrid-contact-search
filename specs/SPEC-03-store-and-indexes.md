@@ -2,7 +2,7 @@
 Status: approved
 Area: store
 Phases: P03
-Owns: S03-AC-1..S03-AC-27   Depends on: SPEC-01 (synthetic CRM contacts, gazetteer coordinates), SPEC-02 (chunk document content, `embedding_model` value, AC-10, AC-11, AC-12, caller of the dimension and embedding-model guards, S02-AC-29 refusal code), SPEC-04 (consumer of both indexes and of the `contact_chunks` place secondary indexes, S04-AC-71; AC-3, AC-5, AC-13; `search_log` record shape), P00 foundation (Atlas capability test, shared search-visibility wait, email/phone normalisation, geohash), ADR-001, ADR-002, ADR-007, ADR-008, ADR-012, ADR-015
+Owns: S03-AC-1..S03-AC-28   Depends on: SPEC-01 (synthetic CRM contacts, gazetteer coordinates), SPEC-02 (chunk document content, `embedding_model` value, AC-10, AC-11, AC-12, caller of the dimension and embedding-model guards, S02-AC-29 refusal code), SPEC-04 (consumer of both indexes and of the `contact_chunks` place secondary indexes, S04-AC-71; AC-3, AC-5, AC-13; `search_log` record shape), P00 foundation (Atlas capability test, shared search-visibility wait, email/phone normalisation, geohash), ADR-001, ADR-002, ADR-007, ADR-008, ADR-012, ADR-015
 
 ## Context
 
@@ -137,6 +137,7 @@ Binding principles for this area:
 | S03-AC-25 | If, at the start of an ingest run, `contact_chunks` in `HCS_DB` holds at least one chunk whose `embedding_model` differs from the configured embedder's `<model>@<dims>` identifier, then the system shall refuse the run before reading any source, exit with status 2 (the `hcs ingest` refusal code, SPEC-02 S02-AC-29) with a message naming the configured `embedding_model`, one stored `embedding_model` that differs and `HCS_DB`, and write nothing to any collection. |
 | S03-AC-26 | When `hcs indexes apply` runs, the system shall ensure that `contact_chunks` carries the secondary indexes (`tenant_id`, `geohash6`), (`tenant_id`, `geohash5`), (`tenant_id`, `zip`) and (`tenant_id`, `city`), creating each one that is missing, also on a database whose collections and other indexes already exist, leaving unchanged every existing index with the same key pattern, and changing no document, search index, search-index status line or other secondary index; a second run shall create nothing. |
 | S03-AC-27 | When `contact_chunks` holds chunks of two tenants and a plain query filters on `tenant_id` equality together with `geohash6` or `geohash5` membership in a list of cells, or with `zip` or `city` equality, the system shall answer it from mongod with a winning plan that scans the matching S03-AC-26 index (no collection scan), and shall return exactly the fixture chunks of that tenant that satisfy the place condition, without waiting for search-index visibility. |
+| S03-AC-28 | If the search-index listing shows a managed search index with status `DOES_NOT_EXIST` or `DELETING` (a stale entry, for example right after its database or collection was dropped), then the system shall treat that index as absent: `hcs indexes apply` shall wait until the listing no longer shows it, within the 120-second index wait limit, then create it with the desired definition and report it `created` (a lost create race is still re-read as for a concurrent apply, never an "already exists" error); neither `hcs indexes apply` (S03-AC-6) nor the ingest dimension guard (S03-AC-11, S03-AC-12) shall compare the stale entry's `numDimensions` with `HCS_EMBED_DIMS` or refuse because of it; and if the entry is still listed after 120 seconds, `hcs indexes apply` shall exit non-zero naming the index and its last status. |
 
 ## Diagrams
 
@@ -150,6 +151,9 @@ flowchart TD
   R -- yes --> C[create missing collections and secondary indexes]
   C --> L{index exists?}
   L -- no --> CR[create with desired definition] --> P1[print created]
+  L -- "listed DOES_NOT_EXIST or DELETING (S03-AC-28)" --> G{gone from listing within 120 s?}
+  G -- yes --> CR
+  G -- no --> F4[exit non-zero: index, last status]
   L -- yes --> D{vector numDimensions differs from HCS_EMBED_DIMS?}
   D -- yes --> F2[leave index, exit non-zero: dimension mismatch]
   D -- no --> E{desired definition already held?}
@@ -179,6 +183,9 @@ stateDiagram-v2
   [*] --> PENDING: vectorSearch recreated (not queryable until READY)
   READY --> [*]: wait returns
   FAILED --> [*]: wait exits non-zero
+  READY --> DELETING: dropped (index or database)
+  DELETING --> DOES_NOT_EXIST
+  DOES_NOT_EXIST --> [*]: listing clears; apply then creates (S03-AC-28)
 ```
 
 Expand order and where the guard and the visibility wait sit (BLUEPRINT "Verification"):
@@ -457,7 +464,10 @@ Described as behaviour; exact signatures are fixed in the P00 ports and aligned 
 Input: the configured `HCS_EMBED_DIMS` and the server's current `contact_chunks_vec`
 definition. Output: pass, or a refusal that names configured dimensions, index dimensions and
 `HCS_DB` (S03-AC-11, S03-AC-12). When the index is missing, `hcs ingest` refuses with exit 2
-and a hint to run `hcs indexes apply --wait` (SPEC-02 S02-AC-29; Decisions S03-Q4).
+and a hint to run `hcs indexes apply --wait` (SPEC-02 S02-AC-29; Decisions S03-Q4). A
+listed `contact_chunks_vec` with status `DOES_NOT_EXIST` or `DELETING` counts as missing: its
+`numDimensions` is never compared, so it never yields a dimension refusal (S03-AC-28;
+Decisions S03-Q12).
 
 ### Embedding-model guard (consumed by SPEC-02 at the start of `hcs ingest`)
 
@@ -483,6 +493,8 @@ DESIGN 7.5 migration.
 | Empty `contact_chunks` (first ingest) | Embedding-model guard passes; only the dimension guard applies. |
 | Ingest started before `hcs indexes apply` | Refuse with exit 2 and a message to run `hcs indexes apply --wait`; nothing written (SPEC-02 S02-AC-29). |
 | Unmanaged search index present on `contacts` or `contact_chunks` | Left untouched and not reported (S03-AC-5). |
+| `hcs indexes apply` right after the database was dropped and recreated, while the listing still shows both indexes with status `DOES_NOT_EXIST` (or `DELETING`), `queryable` false and the old ids | Each stale entry is treated as absent: apply waits until the listing no longer shows it, then creates the index and prints `created`; never `unchanged` for a stale entry; no dimension refusal from the stale vector entry, even if its `numDimensions` differs from `HCS_EMBED_DIMS`; with `--wait`, waits for READY as in S03-AC-7. If the entry is still listed after 120 s, non-zero exit naming the index and last status (S03-AC-28, Decisions S03-Q12). `PENDING`, `BUILDING`, `READY`, `STALE` and `FAILED` entries keep the existing behaviour. |
+| `hcs ingest` while `contact_chunks_vec` is listed only as `DOES_NOT_EXIST` or `DELETING` | Treated as a missing index: exit 2 with the `hcs indexes apply --wait` hint (SPEC-02 S02-AC-29), never a dimension refusal; nothing written (S03-AC-28). |
 | Two `hcs indexes apply` runs at once | The loser of a create race re-reads the index and reports `unchanged` or `updated`, never an error for "already exists". |
 | mongot not up yet after `docker compose up -d --wait` | Retry with backoff for up to 30 s, then a non-zero exit naming the remedy (S03-AC-9). |
 | Atlas unreachable (Docker down) | Non-zero exit with the `docker compose up -d --wait` hint; the URI is not printed. |
@@ -518,7 +530,7 @@ DESIGN 7.5 migration.
 | Chunk documents from ingestion | none here (SPEC-02 caps and validates) | `chunk_id` present; `event_date` a date; `agent_ids` non-empty; embedding length equals index dimensions | used as a filter other than equality on `chunk_id` and `doc_id`; any key copied into a query | S03-AC-17, S03-AC-18, S03-AC-19 |
 | `doc_id`, `source`, `run_id`, hashes, watermarks, DLQ `reason` | stored as given | equality lookups on fixed fields only | interpreted as a key or operator; a DLQ record carrying source text | S03-AC-20, Contracts `dead_letter` |
 | Tenant of a contact-directory lookup | none | must be a string | omitted from a lookup; widened to several tenants | S03-AC-21 |
-| Search-index metadata from the server | none | status and `numDimensions` read from known fields; a missing field counts as "not ready" or "mismatch" | trusted over the committed definition when deciding `unchanged` | S03-AC-4, S03-AC-6, S03-AC-8, S03-AC-12 |
+| Search-index metadata from the server | none | status and `numDimensions` read from known fields; a missing field counts as "not ready" or "mismatch" | trusted over the committed definition when deciding `unchanged`; a `DOES_NOT_EXIST` or `DELETING` entry taken as an existing index | S03-AC-4, S03-AC-6, S03-AC-8, S03-AC-12, S03-AC-28 |
 | `embedding_model` on stored chunks | none | equality comparison with the configured identifier only; a chunk without `embedding_model` counts as "differs" | used as a key, path or operator; a stored value accepted as the configured model | S03-AC-25 |
 
 No query text, request body or LLM output enters this area. SEC-P2 (scope from the auth
@@ -547,6 +559,7 @@ IDs are kept so references from this and other specs stay valid.
 | S03-Q9 | Out of scope: no `autocomplete` mapping on `first_name` or `last_name`; the lexical baseline (A.7) keeps fuzzy `text` only (P1; Non-goals). |
 | S03-Q10 | Amended 2026-11-29, after the P00 gate (approved by the user). atlas-local 8.0.38 (mongot 1.80.0) rejects `updateSearchIndex` on a `vectorSearch` index with code 2 `BadValue` (`"mappings" is required`), and adding `type` gives code 40415. A drop and recreate under the same name reaches `READY` in under a second (`tests/integration/test_atlas_capabilities.py`). S03-AC-5 therefore reads "definition change applied idempotently (vector: drop and recreate)". A `contact_chunks_vec` definition change is dropped, polled until it is gone from `list_search_indexes`, recreated, and waited on until queryable. `contacts_search` keeps the in-place update. The brief window in which the vector index cannot be queried is accepted for this project; production Atlas supports in-place update. A `numDimensions` change is still refused (S03-AC-6) and never recreated (ADR-008 "Decision update (2026-11-29)"). |
 | S03-Q11 | 2026-11-30, user-approved (SPEC-04 Decision S04-Q29, change B; ADR-015). SPEC-04's degraded branch gains a model-free chunk lookup that reads `contact_chunks` by tenant and place with a plain query, not through `contact_chunks_vec`. Four secondary indexes serve it: (`tenant_id`, `geohash6`), (`tenant_id`, `geohash5`), (`tenant_id`, `zip`), (`tenant_id`, `city`), created idempotently by `hcs indexes apply` with the other secondary indexes, also on an existing database. Cost: four more index entries per chunk write and the index storage; no search-index definition changes, so `contacts_search` and the lexical baseline are untouched (S03-AC-24). Folded into S03-AC-26, S03-AC-27, Contracts "Secondary (non-search) indexes" and edge cases. |
+| S03-Q12 | 2026-11-30, bug fix P03c (requested by the user: "fix hcs indexes apply"). Reproduced on a scratch database: after both search indexes were created and READY, the database was dropped, the collections recreated, and `hcs indexes apply` run at once. The search-index listing still returned both indexes with status `DOES_NOT_EXIST`, `queryable` false and their old ids; apply took them as existing, found the definitions equal, reported `unchanged` and created nothing; the wait then saw the entries vanish and failed with `contacts_search not queryable (last status MISSING)`. Decision: a listed managed search index with status `DOES_NOT_EXIST` or `DELETING` is absent for apply and for the dimension guard. Apply waits, bounded like the S03-Q10 "wait until gone" step (120 s), until the listing no longer shows it, then creates it; the create-race path still holds; the guard never compares a stale entry's `numDimensions`. The wait for queryable and READY (S03-AC-7, S03-AC-8, S03-AC-10) keeps its semantics. `PENDING`, `BUILDING`, `READY`, `STALE` and `FAILED` are unchanged. New criterion S03-AC-28. |
 
 ## Traceability
 
@@ -579,6 +592,7 @@ IDs are kept so references from this and other specs stay valid.
 | S03-AC-25 | ADR-007 (vectors from different providers never mix in one index); BLUEPRINT D14; SPEC-02 S02-AC-27 (`embedding_model` format), S02-AC-29 (exit 2), S02-Q12; Decisions S03-Q3 | `test_s03_ac25_*` | integration |
 | S03-AC-26 | ADR-015; SPEC-04 S04-AC-71, S04-AC-72; constitution P4, P5; BLUEPRINT P03 "Idempotent index apply"; Decisions S03-Q11 | `test_s03_ac26_*` | integration |
 | S03-AC-27 | ADR-015; SPEC-04 S04-AC-71, S04-AC-78; constitution P2; BLUEPRINT A.6.5 (mongot lag applies to search indexes only); Decisions S03-Q11 | `test_s03_ac27_*` | integration |
+| S03-AC-28 | BLUEPRINT P03 "Idempotent index apply", D14; constitution P4; reproduction 2026-11-30 on a scratch database (Decisions S03-Q12); Decisions S03-Q10 (wait until gone) | `test_s03_ac28_*` | integration |
 
 ## Verification
 
@@ -614,3 +628,4 @@ All recipes assume `docker compose up -d --wait`. Coverage check for any criteri
 | S03-AC-25 | `uv run pytest -m integration -q -k s03_ac25`: in an isolated database holding fixture chunks with `embedding_model` `text-embedding-3-small@512`, an ingest run configured with the fake embedder (`hashing-v1@512`) exits 2 naming both values and `HCS_DB`, a spy source records no reads, and every collection count and `ingest_state` are unchanged; with an empty `contact_chunks`, or chunks carrying `hashing-v1@512`, the guard passes. |
 | S03-AC-26 | `uv run pytest -m integration -q -k s03_ac26`: on a test database created with the previous secondary-index set, apply adds exactly the four `contact_chunks` place indexes, prints the same search-index status lines, and leaves document counts and `contacts_search` unchanged; a second apply lists the same index set; with a pre-existing (`tenant_id`, `geohash6`) index under another name, apply succeeds and adds no duplicate. Manually: `uv run hcs indexes apply` then list the `contact_chunks` indexes. |
 | S03-AC-27 | `uv run pytest -m integration -q -k s03_ac27`: fixture chunks of two tenants; for each of `geohash6` in 9 cells, `geohash5` in 9 cells, `zip` and `city`, the query plan's winning stage scans the matching place index (no `COLLSCAN`) and the result is exactly the expected tenant's chunks at that place; a chunk inserted just before the query is returned without a visibility wait. |
+| S03-AC-28 | `uv run pytest -m integration -q -k s03_ac28`: on an isolated test database, apply with `--wait` until both indexes are READY, drop the database, recreate the collections and apply again at once: both lines read `created` (never `unchanged`), the wait reaches READY for both, and the listed index ids differ from the old ones. A listing stub that reports `DOES_NOT_EXIST` and `DELETING` entries (the vector one with other `numDimensions`) shows: apply waits until the entry is gone and then creates; no dimension refusal from apply or the ingest guard (ingest refuses with exit 2 and the `hcs indexes apply --wait` hint); an entry still listed after the limit exits non-zero naming the index and last status; a create that reports "already exists" is re-read; `PENDING`, `BUILDING`, `READY`, `STALE` and `FAILED` entries behave as before. Manually: `uv run hcs indexes apply --wait`, drop `HCS_DB`, run it again at once: exit 0 with `created` twice. |

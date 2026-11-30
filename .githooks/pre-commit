@@ -1,0 +1,42 @@
+#!/bin/sh
+# Git pre-commit gate for contact_search (POSIX sh).
+#
+# Enabled once per clone by `make hooks` (sets core.hooksPath=.githooks; `make sync` runs it).
+# When the staged changes touch src/, tests/, pyproject.toml or uv.lock, it runs ruff check,
+# ruff format --check, lint-imports, mypy and the hermetic pytest suite with
+# HCS_MODEL_PROVIDER=fake, and blocks the commit at the first failing step.
+# Never bypass it: no `git commit --no-verify` / `-n`, no `-c core.hooksPath=...` override.
+
+ROOT=$(git rev-parse --show-toplevel) || exit 1
+cd "$ROOT" || exit 1
+
+if ! git diff --cached --name-only | grep -Eq '^(src/|tests/|pyproject\.toml$|uv\.lock$)'; then
+    exit 0
+fi
+
+if ! command -v uv >/dev/null 2>&1; then
+    echo "[pre-commit] uv not found on PATH" >&2
+    exit 1
+fi
+
+HCS_MODEL_PROVIDER=fake
+export HCS_MODEL_PROVIDER
+
+LOG=$(mktemp "${TMPDIR:-/tmp}/hcs-pre-commit.XXXXXX") || exit 1
+trap 'rm -f "$LOG"' EXIT
+
+run_step() {
+    if ! sh -c "$1" >"$LOG" 2>&1; then
+        echo "[pre-commit] $1 FAILED - commit blocked" >&2
+        tail -n 60 "$LOG" >&2
+        exit 1
+    fi
+}
+
+run_step 'uv run ruff check src tests'
+run_step 'uv run ruff format --check src tests'
+run_step 'uv run lint-imports'
+run_step 'uv run mypy src'
+run_step 'uv run pytest -q -m "not integration and not eval"'
+
+exit 0
