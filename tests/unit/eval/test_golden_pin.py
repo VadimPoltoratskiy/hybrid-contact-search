@@ -8,7 +8,7 @@ from pathlib import Path
 
 from contact_search.eval.golden import default_golden_path, file_sha256
 
-GOLDEN_HAND_SHA256 = "c40d21976b7d8683931e35a19c569e446347966b22bf61fd67b2e0540e3a788c"
+GOLDEN_HAND_SHA256 = "0a13cba247986cda3b289a1870279a1116d781e36491f34a5eeff2acf9b5806f"
 
 
 def test_s05_ac5_hand_file_matches_pinned_sha256() -> None:

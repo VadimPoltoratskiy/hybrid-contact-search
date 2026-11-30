@@ -1,4 +1,4 @@
-{"kind": "meta", "seed": 42, "today": "2026-06-01", "planted_sha256": "81ffcefe577175f36721891a913ea1e53440a7e10f32fb3346153f8001ec02ad", "metrics_version": "1"}
+{"kind": "meta", "seed": 42, "today": "2026-06-01", "planted_sha256": "78573ee3ab2fefcff319754212c90a196c614127a6ac1aa3b57b9bafe5e4d922", "metrics_version": "1"}
 {"kind": "query", "query_id": "H-001", "tenant_id": "brk_001", "class": "name", "query": "Georgina Radcliffe", "relevant_contact_ids": ["c_10006"]}
 {"kind": "query", "query_id": "H-002", "tenant_id": "brk_001", "class": "name", "query": "Severin Stanhope", "relevant_contact_ids": ["c_10009"]}
 {"kind": "query", "query_id": "H-003", "tenant_id": "brk_001", "class": "typo", "query": "Mortimer Everheart", "relevant_contact_ids": ["c_10010"]}
