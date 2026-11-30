@@ -960,3 +960,173 @@ the current tree also logged no `model_warmup_failed`.
 - Side observation, present in both trees and not caused by P04g: stopping `hcs serve` with
   SIGINT ends with a `KeyboardInterrupt` traceback raised during the pymongo `client.close()`
   in `_serve`'s `finally`, after uvicorn has already logged a clean shutdown.
+
+## Harder descriptive slice baseline (2026-11-30)
+
+Baseline for the `descriptive` variant `shared_place` (SPEC-01 Decision S01-Q14, plan
+`plans/PLAN-SPEC-01-shared-place.md`, P01b + P05b, uncommitted on top of `358b651`). Each tenant
+gets 6 new planted descriptive cases whose place is shared with partially matching distractors.
+The report gains the per-variant slice table `descriptive/shared_place` vs `descriptive/other`
+(S05-AC-29). Gate rules, metric definitions (`metrics_version` 1), the fingerprint definition and
+the hand query rows are unchanged.
+
+### Run setup
+
+| Field | Value |
+|---|---|
+| Synth | `HCS_TODAY=2026-06-01 hcs synth --seed 42`: tenants 2, agents 8, contacts 300, users 4; per source rows (corrupt / injection): showing_notes 600 (2/2), call_summaries 400 (2/2), email_log 500 (2/2), open_house_signins 240 (2/2), listing_descriptions 120 (2/2), crm_activity 600 (2/2); planted cases 66 -> **78**; `planted_digest` `sha256:430d2703...58011` -> `sha256:d8325131...b2b4` |
+| Planted-case check | vs the pre-change manifest (66 cases): 0 missing, 0 changed (case id, query, expected contacts and docs all identical), 12 new = `pc_brk_00{1,2}_descriptive_07..12`, all `variant=shared_place`. Only `planted_digest` differs at manifest top level. Re-running synth gave a byte-identical `manifest.json` |
+| Warehouse change | same row ids and counts per source; 98 existing rows rewritten to plant the shared-place targets and distractors (showing_notes, open_house_signins, listing_descriptions, crm_activity; call_summaries and email_log untouched) |
+| Rebuild | both DBs dropped (`hcs_fake`, `hcs_openai` only), then `indexes apply --wait`, `seed contacts`, `ingest --all`, `indexes wait`. Each provider: read 2460, upserted 2448, **dlq 12 = 12 planted corrupt rows**, chunks 2456 (1228 per tenant, all searchable), contacts 300. Digest fake `sha256:07393dd4...b7c3`, OpenAI `sha256:55dc4c2f...cfe9` |
+| Normal eval | `hcs eval --modes lexical,semantic,hybrid --gate`; fake -> `data/eval_report.json` (copy `hard/fake_normal_A.json`), OpenAI -> `hard/openai_normal_A.json` (scratch) |
+| Forced degrade | `HCS_PARSE_TIMEOUT_MS=0 hcs eval --modes lexical,hybrid --gate` -> `hard/{fake,openai}_forced_A.json` (scratch) |
+| Compared with | fake normal `timeout/fake_before.json`, OpenAI normal `openai/eval_timeout.json`, forced `timeout/{fake,openai}_forced_after.json` (all scratch, all on the 66-case data) |
+
+**Golden freeze (S05-Q15, open).** `eval/golden_hand.jsonl` meta still pins `planted_sha256`
+`81ffcefe...ec02ad` (66 cases); the 78-case fingerprint is `78573ee3...e5e4d922`. So the official
+`hcs eval --gate` exits **3 (invalid run)** for both providers, and the hermetic suite has the one
+plan-sanctioned failure `test_s05_ac3_seed42_no_freeze_mismatch` (1180 passed, 1 failed).
+`pytest -m integration` passed 212. The tracked golden file was **not** edited (P7). All numbers
+below are measurement-only: `hcs eval` run through `hard/eval_scratch_golden.py` against a scratch
+copy of the golden file whose only change is the meta `planted_sha256` (the S05-Q15 default
+resolution); its hand SHA is `0a13cba2...` instead of `c40d2197...`. Resolving S05-Q15 needs the
+user's approval.
+
+> NOTICE: the fake numbers measure the deterministic fakes, not OpenAI quality. The OpenAI runs
+> are live and do not gate a check (CLAUDE.md).
+
+### 1. Normal eval, class x mode (recall@10 / MRR / nDCG@10), before -> after
+
+`descriptive` grows from 22 to 34 ranked rows (40 golden rows, 6 of them possible-new-lead rows
+without a ranked target). Cells for the other classes keep their rows.
+
+| class | mode | fake before | fake after | OpenAI before | OpenAI after |
+|---|---|---|---|---|---|
+| name | lexical | 1.0000 / 1.0000 / 1.0000 | same | 1.0000 / 1.0000 / 1.0000 | same |
+| name | semantic | 0.4444 / 0.4204 / 0.4239 | same | 0.3889 / 0.3889 / 0.3889 | 0.4444 / 0.4444 / 0.4444 (b) |
+| name | hybrid | 1.0000 / 1.0000 / 1.0000 | same | 1.0000 / 1.0000 / 1.0000 | same |
+| typo | lexical | 1.0000 / 1.0000 / 1.0000 | same | 1.0000 / 1.0000 / 1.0000 | same |
+| typo | semantic | 1.0000 / 0.9688 / 0.9769 | same | 1.0000 / 0.8958 / 0.9226 | 0.9375 / 0.8333 / 0.8601 (b) |
+| typo | hybrid | 1.0000 / 1.0000 / 1.0000 | same | 1.0000 / 1.0000 / 1.0000 | same |
+| location_only | lexical | 0.0000 / 0.0000 / 0.0000 | same | 0.0000 / 0.0000 / 0.0000 | same |
+| location_only | semantic | 0.1250 / 0.1075 / 0.0995 | 0.1250 / 0.1090 / 0.0995 (a) | 0.1875 / 0.1111 / 0.1343 | 0.1875 / 0.1179 / 0.1372 (a) |
+| location_only | hybrid | 1.0000 / 0.5750 / 0.6854 | 1.0000 / 0.5854 / 0.6905 (a) | 1.0000 / 0.5875 / 0.6871 | 1.0000 / 0.5594 / 0.6708 (a) |
+| descriptive | lexical | 0.0000 / 0.0000 / 0.0000 (n=22) | 0.0294 / 0.0294 / 0.0294 (n=34) | 0.0000 / 0.0000 / 0.0000 (n=22) | 0.0294 / 0.0294 / 0.0294 (n=34) |
+| descriptive | semantic | 1.0000 / 0.9773 / 0.9832 (n=22) | 1.0000 / 0.9363 / 0.9527 (n=34) | 0.9091 / 0.8864 / 0.8923 (n=22) | 0.9118 / 0.7941 / 0.8233 (n=34) |
+| descriptive | hybrid | 1.0000 / 0.9773 / 0.9832 (n=22) | 1.0000 / 0.9363 / 0.9527 (n=34) | 1.0000 / 0.9432 / 0.9573 (n=22) | 0.9706 / 0.8529 / 0.8821 (n=34) |
+
+(a) existing rows moved, see section 3. (b) live parse-timeout noise, see section 3.
+
+Degraded rows: fake 0 everywhere. OpenAI after: typo/semantic 1, descriptive/semantic 3,
+descriptive/hybrid 2 (before: name/semantic 1, descriptive/semantic 3). Errors 0 everywhere.
+Gate (scratch golden) PASS 12 of 12 for both providers, exit 0; official golden exit 3.
+Safety 0 violations for both (access_control 0/1152, explain 0/252, adversarial 0/72; before
+0/1008, 0/204, 0/72). Possible-new-lead hits: lexical 0/6, semantic 6/6, hybrid 6/6 for both
+providers (OpenAI semantic was 5/6 before; `possible_new_lead_02` had degraded). The OpenAI run
+logged 7 `search_degraded`, 0 `explain_unavailable` and 0 `model_warmup_failed` warnings.
+
+### 2. Per-variant slice (normal eval)
+
+| slice | mode | n | fake | OpenAI | OpenAI degraded |
+|---|---|---|---|---|---|
+| descriptive/shared_place | lexical | 12 | 0.0833 / 0.0833 / 0.0833 | 0.0833 / 0.0833 / 0.0833 | 0 |
+| descriptive/shared_place | semantic | 12 | 1.0000 / 0.8611 / 0.8968 | 0.9167 / 0.6250 / 0.6968 | 1 |
+| descriptive/shared_place | hybrid | 12 | 1.0000 / 0.8611 / 0.8968 | 1.0000 / 0.7083 / 0.7801 | 1 |
+| descriptive/other | lexical | 22 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0 |
+| descriptive/other | semantic | 22 | 1.0000 / 0.9773 / 0.9832 | 0.9091 / 0.8864 / 0.8923 | 2 |
+| descriptive/other | hybrid | 22 | 1.0000 / 0.9773 / 0.9832 | 0.9545 / 0.9318 / 0.9378 | 1 |
+
+The new slice does what it was built for: with recall held at 1.0, hybrid MRR drops from 0.98
+(fake) / 0.93 (OpenAI) on `other` to 0.86 / 0.71 on `shared_place`, because distractors on the
+same street now compete. First relevant rank per shared_place row, hybrid:
+- fake: brk_001 07..12 -> 1, 1, 1, 2, 1, 1; brk_002 07..12 -> 1, 1, 2, 3, 1, 1.
+- OpenAI: brk_001 07..12 -> 1, 1, 1, 4, 1 (degraded, recovered by the location-aware branch), 3;
+  brk_002 07..12 -> 4, 1, 3, 3, 1, 1.
+The one lexical hit is `pc_brk_001_descriptive_11` (rank 1 in both providers). `descriptive/other`
+equals the previous 22-row descriptive cell exactly for fake; for OpenAI it differs only by the
+noise rows listed below.
+
+### 3. Existing rows that moved (normal eval)
+
+**Fake: 5 of 252 existing rows moved, all location_only.** Existing-row-only recomputation
+leaves every other cell identical, including all 22 old descriptive rows.
+
+| row | mode | rank before -> after | cause |
+|---|---|---|---|
+| H-006 (Tern Terrace) | hybrid | 3 -> 1 | data: relevant contact c_10088 gained two rewritten rows (showing_notes 84589, crm_activity 9310, both now Flint Court distractors for `pc_brk_001_descriptive_07`) |
+| H-006 | semantic | unranked -> 13 | same |
+| H-013 (Aspen Court) | hybrid | 1 -> 2 | data: relevant contact c_20106 lost crm_activity 9063 (reassigned to c_20120, the Beech Avenue `shared_place` target) |
+| P-pc_brk_001_location_only_04 (Puffin Way) | semantic | 17 -> unranked | data: relevant contact c_10114 lost crm_activity 9058 (reassigned to c_10149 as a Cobalt Court distractor) |
+| P-pc_brk_001_location_only_05 (Starling Avenue) | semantic | 19 -> 17 | data: other contacts' chunks changed in the tenant-wide vector ranking (all three relevant contacts unchanged); outside the top 10 both times |
+
+None of the rewritten rows names Tern Terrace, Aspen Court, Puffin Way or Starling Avenue. The
+moves come from the shared-place stage reassigning existing rows (same ids) between contacts, which
+changes those contacts' chunk sets and so their vector scores. That is a legitimate consequence of
+the new distractors, not a ranking regression; the cell change is MRR +0.010 (hybrid) and
++0.0015 (semantic).
+
+**OpenAI: 14 of 252 existing rows moved.**
+
+| row | class | mode | rank before -> after | degraded b -> a | attribution |
+|---|---|---|---|---|---|
+| H-006 | location_only | hybrid | 3 -> 1 | f -> f | data (same as fake) |
+| H-006 | location_only | semantic | unranked -> 19 | f -> f | data (same as fake) |
+| H-013 | location_only | hybrid | 1 -> 3 | f -> f | data (same as fake; fake 1 -> 2) |
+| P-pc_brk_001_location_only_05 | location_only | semantic | 13 -> 12 | f -> f | data, outside top 10 |
+| P-pc_brk_002_location_only_05 (Cypress Lane) | location_only | hybrid | 1 -> 2 | f -> f | likely data: relevant contacts unchanged, but 6 of 12 brk_002 contacts in zip 62332 had rows rewritten (in-cell competitors); live parse variance not excluded (the fake row did not move) |
+| P-pc_brk_002_location_only_06 (zip 51224) | location_only | semantic, hybrid | 5 -> 4 | f -> f | data: both relevant contacts c_20064, c_20068 had a crm_activity row rewritten |
+| H-002 | name | semantic | unranked -> 1 | t -> f | live noise: the previous run's parse timeout did not recur |
+| P-pc_brk_001_no_name_03 | descriptive | semantic | unranked -> 1 | t -> f | live noise (recovered) |
+| P-pc_brk_001_possible_new_lead_02 | descriptive | semantic | unranked -> unranked | t -> f | live noise (recovered; new-lead hit 5/6 -> 6/6) |
+| P-pc_brk_001_no_name_01 | descriptive | hybrid | 4 -> 1 | f -> f | live parse variance; back to the rank 1 seen in all 9 non-degraded earlier repeats (see "Parse-timeout resilience") |
+| P-pc_brk_001_misspelt_name_06 | typo | semantic | 1 -> unranked | f -> t | live noise: parse timeout |
+| P-pc_brk_002_descriptive_05 | descriptive | hybrid | 1 -> unranked | f -> t | live noise: parse timeout; degraded place list did not reach the contact |
+| P-pc_brk_002_no_name_02 | descriptive | semantic | 1 -> unranked | f -> t | live noise: parse timeout |
+
+Recomputed over the 22 existing descriptive rows only, OpenAI semantic is unchanged
+(0.9091 / 0.8864 / 0.8923) and hybrid is 0.9545 / 0.9318 / 0.9378 vs 1.0000 / 0.9432 / 0.9573,
+entirely from the `brk_002_descriptive_05` timeout. The drop of the full descriptive cells
+(hybrid MRR 0.9432 -> 0.8529) is otherwise the new shared_place rows.
+
+### 4. Forced degrade (`HCS_PARSE_TIMEOUT_MS=0`), lexical + hybrid
+
+Fake and OpenAI again gave **identical rows (192 of 192)**: the degraded branch makes no model,
+embedding or vector call. **0 of 168 existing rows moved** for either provider, so the rewritten
+warehouse rows do not touch the degraded branch.
+
+| class | mode | n | before | after | degraded (b / a) |
+|---|---|---|---|---|---|
+| name | lexical, hybrid | 18 | 1.0000 / 1.0000 / 1.0000 | same | 0 / 0 |
+| typo | lexical, hybrid | 16 | 1.0000 / 1.0000 / 1.0000 | same | 0 / 0 |
+| location_only | lexical | 16 | 0.0000 / 0.0000 / 0.0000 | same | 0 / 0 |
+| location_only | hybrid | 16 | 1.0000 / 0.5156 / 0.6625 | same | 16 / 16 |
+| descriptive | lexical | 22 -> 34 | 0.0000 / 0.0000 / 0.0000 | 0.0294 / 0.0294 / 0.0294 | 0 / 0 |
+| descriptive | hybrid | 22 -> 34 | 0.0909 / 0.0227 / 0.0389 | 0.0882 / 0.0441 / 0.0546 | 28 / 40 |
+
+| slice | mode | n | forced (both providers) | degraded |
+|---|---|---|---|---|
+| descriptive/shared_place | lexical | 12 | 0.0833 / 0.0833 / 0.0833 | 0 |
+| descriptive/shared_place | hybrid | 12 | 0.0833 / 0.0833 / 0.0833 | 12 |
+| descriptive/other | lexical | 22 | 0.0000 / 0.0000 / 0.0000 | 0 |
+| descriptive/other | hybrid | 22 | 0.0909 / 0.0227 / 0.0389 | 28 |
+
+Only `pc_brk_001_descriptive_11` is found under forced degrade (rank 1, the same lexical hit);
+the other 11 shared_place rows are unranked, as expected when the degraded place set ties the
+target with every distractor on the shared street. Gate (scratch golden) PASS 12 of 12, exit 0,
+for both. Safety 0 violations (access_control 0/768, explain 0/4, adversarial 0/48).
+
+### Caveats
+
+- Every metric here comes from a scratch golden copy with an updated meta fingerprint; the
+  official `hcs eval` is an invalid run (exit 3) until S05-Q15 is approved and applied.
+- The pre-change reports are older runs on the 66-case data and older DBs. The "data" attributions
+  are based on the warehouse diff (`hard/diff_wh.py`, `hard/near.py`, scratch) against an earlier
+  seed-42 snapshot, not on per-row result lists (the report does not store them).
+- Each OpenAI eval is a single live run; the parse-timeout rows are noise that can move either way
+  between runs. The 7 degraded OpenAI rows in the normal run are all of that kind.
+- The shared_place slice has only 12 rows (6 per tenant); one rank change moves its MRR by up to
+  0.04.
+- Operational: right after `drop_database`, `hcs indexes apply --wait` can read a stale search
+  index listing from mongot, print `unchanged` and then fail with `not queryable (last status
+  MISSING)`. The rebuild here waited for the listing to empty before applying
+  (`hard/dropdb.py`, scratch).

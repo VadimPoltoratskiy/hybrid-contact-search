@@ -247,6 +247,21 @@ MISSPELT_COMMENT_TEMPLATES: Final[tuple[str, ...]] = (
     "Neighbour dropping in, asked about the timeline.",
 )
 
+# ``shared_place`` distractor rows (Decision S01-Q14). Slots as above, filled per distractor
+# pattern with the case's values or a differing one; only controlled-vocabulary terms, no name.
+SHARED_DISTRACTOR_NOTE_TEMPLATES: Final[tuple[str, ...]] = (
+    "Walked {place} together: {beds}-bed {type}, the {features} stood out. Client is {verb} "
+    "but comparing options.",
+    "On {place} the {type} got a look ({beds}-bed); noted the {features}. They said they are "
+    "{verb}.",
+    "Brief stop at {place}. One {type}, {beds}-bed, {features} in place; the client is {verb} "
+    "later on.",
+)
+SHARED_DISTRACTOR_CRM_NOTES: Final[tuple[str, ...]] = (
+    "Logged a {type} lead tied to {place} while {verb}.",
+    "Keep {place} on the list; {verb}, leaning to a {type}.",
+)
+
 # ---------------------------------------------------------------- query templates
 # Worded apart from every warehouse template (S01-AC-33).
 
@@ -269,6 +284,14 @@ NO_NAME_QUERY_TEMPLATES: Final[tuple[str, ...]] = (
 LEAD_QUERY_TEMPLATES: Final[tuple[str, ...]] = (
     "walk-in visitor {verb} a {type} with {features} by {place}",
     "open day guest {verb} a {type} around {place} who mentioned {features}",
+)
+
+# ``shared_place`` descriptive queries (Decision S01-Q14): new tuple, so the existing
+# ``DESCRIPTIVE_QUERY_TEMPLATES`` indexing (and every earlier query) is unchanged.
+SHARED_PLACE_QUERY_TEMPLATES: Final[tuple[str, ...]] = (
+    "{verb} a {beds}-bed {type} that has {features}, located on {place}{tf}",
+    "the person {verb} one {beds}-bed {type} featuring {features} along {place}{tf}",
+    "{beds}-bed {type} offering {features} at {place}, contact {verb}{tf}",
 )
 
 # ---------------------------------------------------------------- adversarial payloads

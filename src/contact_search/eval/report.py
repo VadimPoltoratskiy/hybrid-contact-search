@@ -31,6 +31,12 @@ _TABLE_HEADER: Final = (
     "| class         | mode     | n   | recall@10 | MRR    | nDCG@10 | degraded | errors |",
     "|---------------|----------|-----|-----------|--------|---------|----------|--------|",
 )
+_SLICE_HEADER: Final = (  # the label column is 24 characters wide
+    "| slice                    | mode     | n   | recall@10 | MRR    "
+    "| nDCG@10 | degraded | errors |",
+    "|--------------------------|----------|-----|-----------|--------"
+    "|---------|----------|--------|",
+)
 _OPS: Final = dict(GATE_RULES)
 
 
@@ -62,6 +68,22 @@ class Cell:
     degraded: int
     errors: int
     repeated_ids: int
+    measured: bool
+
+
+@dataclass(frozen=True)
+class SliceCell:
+    """One informational slice x mode entry (S05-AC-29); never read by the gate."""
+
+    slice: str
+    cls: str
+    mode: str
+    n: int
+    recall_at_10: float | None
+    mrr: float | None
+    ndcg_at_10: float | None
+    degraded: int
+    errors: int
     measured: bool
 
 
@@ -136,6 +158,7 @@ def build_report(
     header: ReportHeader,
     modes: Sequence[str],
     cells: Sequence[Cell],
+    slices: Sequence[SliceCell],
     rows: Sequence[Mapping[str, Any]],
     new_lead_cases: Sequence[Mapping[str, Any]],
     gate: GateOutcome,
@@ -175,6 +198,21 @@ def build_report(
             }
             for c in cells
         ],
+        "slices": [
+            {
+                "slice": s.slice,
+                "class": s.cls,
+                "mode": s.mode,
+                "n": s.n,
+                "recall_at_10": s.recall_at_10,
+                "mrr": s.mrr,
+                "ndcg_at_10": s.ndcg_at_10,
+                "degraded": s.degraded,
+                "errors": s.errors,
+                "measured": s.measured,
+            }
+            for s in slices
+        ],
         "rows": [dict(r) for r in rows],
         "new_lead_cases": [dict(c) for c in new_lead_cases],
         "gate": _gate(gate),
@@ -203,7 +241,9 @@ def _problem_line(p: Mapping[str, Any]) -> str:
 
 
 def render_stdout(report: Mapping[str, Any], out_path: Path | None) -> list[str]:
-    """Header, golden line, notice, problems, table, gate, safety, report path, exit line."""
+    """Header, golden line, notice, problems, class table, slice table, gate, safety, report path,
+    exit line. The slice table (S05-AC-29) is informational; the gate line reads only ``gate``.
+    """
     golden = report["golden"]
     counts = " ".join(f"{cls}={n}" for cls, n in golden["rows"].items())
     seed = report["dataset_seed"]
@@ -228,6 +268,16 @@ def render_stdout(report: Mapping[str, Any], out_path: Path | None) -> list[str]
             f"| {cell['class']:<13} | {cell['mode']:<8} | {cell['n']:<3} | "
             f"{_fmt(cell['recall_at_10']):<9} | {_fmt(cell['mrr']):<6} | "
             f"{_fmt(cell['ndcg_at_10']):<7} | {cell['degraded']:<8} | {cell['errors']:<6} |"
+        )
+    lines.append("")
+    lines += list(_SLICE_HEADER)
+    for entry in report["slices"]:
+        if entry["mode"] not in modes:
+            continue
+        lines.append(
+            f"| {entry['slice']:<24} | {entry['mode']:<8} | {entry['n']:<3} | "
+            f"{_fmt(entry['recall_at_10']):<9} | {_fmt(entry['mrr']):<6} | "
+            f"{_fmt(entry['ndcg_at_10']):<7} | {entry['degraded']:<8} | {entry['errors']:<6} |"
         )
     lines.append("")
     gate = report["gate"]

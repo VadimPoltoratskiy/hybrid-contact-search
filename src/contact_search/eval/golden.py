@@ -35,6 +35,14 @@ _FINGERPRINT_KEYS: Final[tuple[str, ...]] = (
     "new_lead_doc_ids",
 )
 
+# Per-variant slices of class ``descriptive`` (S05-AC-29, S05-Q14). Informational only: the
+# slice label is not a golden-row field, so ``_FINGERPRINT_KEYS`` and the fingerprint are unchanged.
+SLICE_CLASS: Final = "descriptive"
+SHARED_PLACE_VARIANT: Final = "shared_place"
+SHARED_PLACE_SLICE: Final = "descriptive/shared_place"
+OTHER_SLICE: Final = "descriptive/other"
+SLICES: Final[tuple[str, ...]] = (SHARED_PLACE_SLICE, OTHER_SLICE)
+
 
 def default_golden_path() -> Path:
     """``<repo>/eval/golden_hand.jsonl`` (src layout), independent of the working directory."""
@@ -325,6 +333,32 @@ def planted_fingerprint(rows: Iterable[GoldenRow]) -> str:
     ]
     text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def slice_labels(manifest: Mapping[str, Any], rows: Sequence[GoldenRow]) -> dict[str, str]:
+    """``query_id`` -> slice label for every ``descriptive`` row (S05-AC-29).
+
+    A planted row whose manifest case has the optional ``variant == "shared_place"`` is
+    ``descriptive/shared_place``; every other ``descriptive`` row, hand rows included, is
+    ``descriptive/other``. Rows of other classes get no label.
+    """
+    cases = manifest.get("planted_cases")
+    shared: set[str] = set()
+    if isinstance(cases, Sequence):
+        shared = {
+            f"P-{case.get('case_id')}"
+            for case in cases
+            if isinstance(case, Mapping) and case.get("variant") == SHARED_PLACE_VARIANT
+        }
+    return {
+        row.query_id: (
+            SHARED_PLACE_SLICE
+            if row.origin == "planted" and row.query_id in shared
+            else OTHER_SLICE
+        )
+        for row in rows
+        if row.cls == SLICE_CLASS
+    }
 
 
 # ---------------------------------------------------------------- checks

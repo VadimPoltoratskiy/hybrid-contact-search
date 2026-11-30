@@ -1,4 +1,9 @@
-"""Stage orchestration (spec diagram order). Pure except ``run``, which hands off to the writer."""
+"""Stage orchestration (spec diagram order). Pure except ``run``, which hands off to the writer.
+
+Batch-1 stages: gazetteer, CRM, warehouse, name cases, semantic cases, adversarial rows, coarse
+evidence, then the ``shared_place`` descriptive variant (Decision S01-Q14), last, with its own
+random stream and only free background rows, so the stages before it are unchanged.
+"""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -12,6 +17,7 @@ from contact_search.synth import (
     invariants,
     plant_names,
     plant_semantic,
+    plant_shared_place,
     render,
     warehouse,
     writer,
@@ -69,7 +75,10 @@ def generate(params: Params) -> Dataset:
 
 
 def generate_batch1(params: Params) -> Dataset:
-    """Every batch-1 stage. Nothing here reads ``params.batch`` (S01-AC-26)."""
+    """Every batch-1 stage. Nothing here reads ``params.batch`` (S01-AC-26).
+
+    Raises ``SynthInvariantError`` (S01-AC-38) when the ``shared_place`` variant is infeasible.
+    """
     b = Builder(params=params)
     geography = gazetteer.build(sub_rng(params.seed, "gazetteer"))
     b.gazetteer = list(geography.entries)
@@ -80,6 +89,13 @@ def generate_batch1(params: Params) -> Dataset:
     plant_semantic.build(b, geography, ctx)
     adversarial.build(b, ctx)
     plant_semantic.plant_coarse_evidence(b, geography, ctx)
+    targets = batches.change_targets(b.freeze(), params)
+    try:
+        plant_shared_place.build(b, geography, ctx, batch2_targets=targets)
+    except plant_shared_place.SharedPlaceInfeasible as exc:
+        raise SynthInvariantError(
+            [invariants.Violation("S01-AC-38", f"{exc.code} {exc.detail}")]
+        ) from None
     return b.freeze()
 
 

@@ -3,7 +3,9 @@
 ``apply_batch2`` always starts from the full batch-1 dataset, so the batch-2 output is the same
 with or without a prior batch-1 run (S01-AC-26). It is the only stage that reads
 ``params.batch``. Change targets are background rows that no manifest list references, and no
-contact ever changes (S01-AC-29).
+contact ever changes (S01-AC-29). The ``shared_place`` cases are ignored when the targets and the
+background streets are chosen: their rows were free background rows of the generator without
+the variant, which never picks them, so batch 2 is the same with or without it (S01-AC-37).
 """
 
 import random
@@ -14,12 +16,14 @@ from typing import Final
 from contact_search.synth import adversarial, dates, gazetteer, lists, warehouse
 from contact_search.synth.model import (
     DEFECT_REASON,
+    SHARED_PLACE_VARIANT,
     SOURCES,
     BatchChange,
     Builder,
     CorruptRow,
     Dataset,
     Params,
+    PlantedCase,
     SourceRow,
     sub_rng,
 )
@@ -30,6 +34,7 @@ TEXT_CHANGED: Final = 2
 NEW_ROWS: Final = 2
 _CANARY_BASE: Final = 90000
 _RESERVING_KINDS: Final = frozenset({"descriptive", "no_name", "possible_new_lead"})
+_NOT_A_TARGET: Final = frozenset({"new", "corrupt"})
 
 
 def _rewrite(rng: random.Random, source: str) -> str:
@@ -55,6 +60,25 @@ def _date_new_row(row: dict[str, object], source: str, rng: random.Random, p: Pa
         row["event_date"] = event
 
 
+def _listed_doc_ids(ds: Dataset, planted: list[PlantedCase]) -> set[str]:
+    """``Dataset.manifest_doc_ids`` restricted to the given planted cases."""
+    ids: set[str] = {d for c in planted for d in c.expected_doc_ids}
+    ids.update(r.doc_id for r in ds.injection_rows)
+    ids.update(r.doc_id for r in ds.adversarial_rows)
+    ids.update(r.doc_id for r in ds.corrupt_rows)
+    return ids
+
+
+def change_targets(ds: Dataset, params: Params) -> frozenset[str]:
+    """Doc ids of the existing rows that batch 2 changes (every change but ``new``/``corrupt``).
+
+    It runs ``apply_batch2`` itself, so there is one selection definition. It reads only
+    ``params.seed`` and ``params.today``, never ``params.batch`` (S01-AC-26).
+    """
+    changed = apply_batch2(ds, params).batch_changes
+    return frozenset(c.doc_id for c in changed if c.change not in _NOT_A_TARGET)
+
+
 def apply_batch2(ds: Dataset, params: Params) -> Dataset:
     rng = sub_rng(params.seed, "batch2")
     geography = gazetteer.geography_from_entries(ds.gazetteer)
@@ -64,11 +88,10 @@ def apply_batch2(ds: Dataset, params: Params) -> Dataset:
     b.users = list(ds.users)
     b.canary = _CANARY_BASE
     b.rows = {s: {r.key: dict(r.columns) for r in ds.rows[s]} for s in SOURCES}
-    reserved = frozenset(
-        c.place_id for c in ds.planted_cases if c.kind in _RESERVING_KINDS and c.place_id
-    )
+    earlier = [c for c in ds.planted_cases if c.variant != SHARED_PLACE_VARIANT]
+    reserved = frozenset(c.place_id for c in earlier if c.kind in _RESERVING_KINDS and c.place_id)
     ctx = warehouse.Ctx(b, geography, reserved=reserved)
-    excluded = set(ds.manifest_doc_ids()) | set(ds.reservations.values())
+    excluded = _listed_doc_ids(ds, earlier) | set(ds.reservations.values())
     changes: list[BatchChange] = []
     corrupt: list[CorruptRow] = list(ds.corrupt_rows)
     next_key = {s: warehouse.next_key_number(b.rows[s], s) for s in SOURCES}

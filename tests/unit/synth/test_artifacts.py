@@ -19,7 +19,14 @@ import pytest_socket
 from contact_search.synth import generate as gen
 from contact_search.synth import invariants, render, writer
 from contact_search.synth.generate import SynthInvariantError, run
-from contact_search.synth.model import KEY_COLUMN, SOURCES, Contact, Dataset, SourceRow
+from contact_search.synth.model import (
+    KEY_COLUMN,
+    SOURCES,
+    BatchChange,
+    Contact,
+    Dataset,
+    SourceRow,
+)
 from contact_search.synth.writer import SynthWriteError
 from tests.unit.synth.conftest import TODAY, params
 from tests.unit.synth.test_warehouse import EXPECTED_SCHEMAS
@@ -185,6 +192,60 @@ def _mut_ac34(ds: Dataset) -> Dataset:
     )
 
 
+def _shared_replace(ds: Dataset, **changes: Any) -> Dataset:
+    """Replace fields of the first ``shared_place`` case (``_case_replace`` picks by kind)."""
+    cases = list(ds.planted_cases)
+    i = next(i for i, c in enumerate(cases) if c.variant == "shared_place")
+    cases[i] = replace(cases[i], **changes)
+    return replace(ds, planted_cases=tuple(cases))
+
+
+def _first_shared(ds: Dataset) -> Any:
+    return next(c for c in ds.planted_cases if c.variant == "shared_place")
+
+
+def _mut_ac9_shared(ds: Dataset) -> Dataset:
+    first = _first_shared(ds)
+    return replace(ds, planted_cases=tuple(c for c in ds.planted_cases if c is not first))
+
+
+def _mut_ac35(ds: Dataset) -> Dataset:
+    case = _first_shared(ds)
+    other = next(
+        c.contact_id
+        for c in ds.contacts
+        if c.tenant_id == case.tenant_id and c.contact_id not in case.expected_contact_ids
+    )
+    return _shared_replace(ds, expected_contact_ids=(other,))
+
+
+def _mut_ac36(ds: Dataset) -> Dataset:
+    """Strip the case street from every row outside the case's expected documents."""
+    case = _first_shared(ds)
+    name = next(e.name for e in ds.gazetteer if e.place_id == case.place_id)
+    rows = {}
+    for source, table in ds.rows.items():
+        out = []
+        for r in table:
+            if r.doc_id in case.expected_doc_ids or r.tenant_id != case.tenant_id:
+                out.append(r)
+                continue
+            cols = {
+                k: v.replace(name, "the street") if isinstance(v, str) else v
+                for k, v in r.columns.items()
+            }
+            out.append(SourceRow(source, cols))
+        rows[source] = tuple(out)
+    return replace(ds, rows=rows)
+
+
+def _mut_ac37(ds: Dataset) -> Dataset:
+    case = _first_shared(ds)
+    doc_id = case.expected_doc_ids[0]
+    change = BatchChange(2, doc_id, case.tenant_id, doc_id.split(":", 1)[0], "resaved")
+    return replace(ds, batch_changes=(change,))
+
+
 MUTATIONS: dict[str, Callable[[Dataset], Dataset]] = {
     "S01-AC-2": _break_agent_ids,
     "S01-AC-10": _mut_ac10,
@@ -193,6 +254,10 @@ MUTATIONS: dict[str, Callable[[Dataset], Dataset]] = {
     "S01-AC-24": _mut_ac24,
     "S01-AC-33": _mut_ac33,
     "S01-AC-34": _mut_ac34,
+    "S01-AC-9": _mut_ac9_shared,
+    "S01-AC-35": _mut_ac35,
+    "S01-AC-36": _mut_ac36,
+    "S01-AC-37": _mut_ac37,
 }
 
 

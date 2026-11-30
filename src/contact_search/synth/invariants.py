@@ -1,4 +1,4 @@
-"""The generator's own runtime self-check (S01-AC-30) for S01-AC-2..29, 33 and 34.
+"""The generator's own runtime self-check (S01-AC-30) for S01-AC-2..29 and 33..37.
 
 S01-AC-25 (byte-identical output across processes with different ``PYTHONHASHSEED``) is a
 property of two runs, not of one dataset, so no single-run check can confirm it; it is proved by
@@ -8,13 +8,14 @@ batch-2 check takes the batch-1 dataset as ``baseline``.
 
 It uses synth's own geohash, normalisation and Jaro-Winkler (``rapidfuzz``), never the
 system's (ARCH-07a). ``Violation.code`` is the AC id; ``detail`` names a row, case or contact
-id, never a token or row text.
+id, never a token or row text. S01-AC-38 (an infeasible ``shared_place`` variant) is raised by
+the ``plant_shared_place`` stage, which checks its own output with ``shared_place_violations``.
 """
 
 import json
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Final
@@ -27,6 +28,7 @@ from contact_search.synth.model import (
     KEY_COLUMN,
     KIND_CLASS,
     KINDS,
+    SHARED_PLACE_VARIANT,
     SOURCE_DEFECT,
     SOURCES,
     Contact,
@@ -55,6 +57,9 @@ MIN_CASES: Final[dict[str, int]] = {
     "possible_new_lead": 3,
     "injection_query": 2,
 }
+# Exactly this many ``shared_place`` descriptive cases per tenant (Decision S01-Q14). The
+# ``descriptive`` minimum above counts the cases outside the variant.
+SHARED_PLACE_CASES: Final = 6
 REQUIRED: Final[dict[str, tuple[str, ...]]] = {
     "showing_notes": ("agent_id", "note", "event_date"),
     "call_summaries": ("agent_id", "phone", "summary", "event_date"),
@@ -241,7 +246,35 @@ def defects_of(row: SourceRow) -> set[str]:
 # ---------------------------------------------------------------- shared indexes
 
 
-class _Index:
+@dataclass(frozen=True)
+class SellerListing:
+    """The structured columns of a listing the contact sells."""
+
+    property_type: object
+    beds: object
+    features: tuple[str, ...]
+    place_id: str | None
+
+
+@dataclass(frozen=True)
+class AttributeProfile:
+    """What a contact's linked, non-corrupt rows carry (S01-AC-13 "linked documents").
+
+    ``words`` and ``beds`` come from every text column (the crm payload JSON included);
+    ``listings`` are the rows the contact sells; ``places`` are the gazetteer entries named in
+    a text column or resolved from a sold listing's ``street_address``.
+    """
+
+    words: frozenset[str]
+    beds: frozenset[int]
+    listings: tuple[SellerListing, ...]
+    places: frozenset[str]
+
+
+class Index:
+    """Contacts, keys, aliases and linked rows of one dataset; shared by the checks and by
+    the ``shared_place`` stage, so both use one definition of "linked documents carry X"."""
+
     def __init__(self, ds: Dataset) -> None:
         self.ds = ds
         self.rows = ds.row_by_doc_id()
@@ -266,6 +299,16 @@ class _Index:
                 if a in self.alias and self.alias[a].place_id != e.place_id:
                     self.alias_clash.append(a)
                 self.alias[a] = e
+        # Aliases by their token run, so ``places_in`` looks up n-grams instead of scanning.
+        self._alias_runs = {" ".join(a.split()): e for a, e in self.alias.items()}
+        self._alias_len = max((len(a.split()) for a in self.alias), default=0)
+        self._places: dict[str, frozenset[str]] = {}
+        # (geohash5, geohash6) of every street, for the neighbouring-street pattern (S01-AC-36)
+        self.street_cells = {
+            e.place_id: (geo.encode(e.lat, e.lng, 5), geo.encode(e.lat, e.lng, 6))
+            for e in ds.gazetteer
+            if e.kind == "street"
+        }
         self.entries = {e.place_id: e for e in ds.gazetteer}
         self.corrupt = {r.doc_id for r in ds.corrupt_rows}
         self.linked: dict[str, list[SourceRow]] = defaultdict(list)
@@ -274,6 +317,7 @@ class _Index:
                 continue
             for cid in self.link(row):
                 self.linked[cid].append(row)
+        self._profiles: dict[str, AttributeProfile] = {}
 
     def link(self, row: SourceRow) -> set[str]:
         out: set[str] = set()
@@ -290,13 +334,92 @@ class _Index:
         return hit
 
     def places_in(self, text: str) -> set[str]:
-        tokens = norm_place(text).split()
-        out = set()
-        for alias, entry in self.alias.items():
-            k = alias.split()
-            if any(tokens[i : i + len(k)] == k for i in range(len(tokens) - len(k) + 1)):
-                out.add(entry.place_id)
-        return out
+        """Every entry with an alias that is a contiguous token run of the text."""
+        found = self._places.get(text)
+        if found is None:
+            tokens = norm_place(text).split()
+            hits = set()
+            for n in range(1, self._alias_len + 1):
+                for i in range(len(tokens) - n + 1):
+                    hit = self._alias_runs.get(" ".join(tokens[i : i + n]))
+                    if hit is not None:
+                        hits.add(hit.place_id)
+            found = frozenset(hits)
+            self._places[text] = found
+        return set(found)
+
+    def profile_of_rows(self, contact_id: str, rows: Iterable[SourceRow]) -> AttributeProfile:
+        """The profile of ``contact_id`` if ``rows`` were its linked, non-corrupt rows."""
+        w: set[str] = set()
+        beds: set[int] = set()
+        places: set[str] = set()
+        listings: list[SellerListing] = []
+        for r in rows:
+            text = row_text(r)
+            w.update(words(text))
+            beds.update(int(m) for m in _BEDS_RE.findall(text))
+            places |= self.places_in(text)
+            if r.source == "listing_descriptions" and r.columns["seller_contact_id"] == contact_id:
+                hit = self.lookup(str(r.columns["street_address"]))
+                feats = r.columns["features"]
+                listings.append(
+                    SellerListing(
+                        property_type=r.columns["property_type"],
+                        beds=r.columns["beds"],
+                        features=tuple(str(f) for f in feats) if isinstance(feats, list) else (),
+                        place_id=hit.place_id if hit is not None else None,
+                    )
+                )
+        places.update(x.place_id for x in listings if x.place_id is not None)
+        return AttributeProfile(frozenset(w), frozenset(beds), tuple(listings), frozenset(places))
+
+    def profile_of(self, contact_id: str) -> AttributeProfile:
+        found = self._profiles.get(contact_id)
+        if found is None:
+            found = self.profile_of_rows(contact_id, self.linked.get(contact_id, []))
+            self._profiles[contact_id] = found
+        return found
+
+
+_Index = Index
+
+
+def profile_of(ix: Index, contact_id: str) -> AttributeProfile:
+    return ix.profile_of(contact_id)
+
+
+def has_type(p: AttributeProfile, property_type: object) -> bool:
+    return property_type in p.words or any(x.property_type == property_type for x in p.listings)
+
+
+def has_beds(p: AttributeProfile, beds: object) -> bool:
+    return beds in p.beds or any(x.beds == beds for x in p.listings)
+
+
+def has_feature(p: AttributeProfile, feature: str) -> bool:
+    return feature in p.words or any(feature in x.features for x in p.listings)
+
+
+def has_intent(p: AttributeProfile, intent: str) -> bool:
+    return _VERBS.get(intent) in p.words or (intent == "seller" and bool(p.listings))
+
+
+def names_place(p: AttributeProfile, place_id: str) -> bool:
+    return place_id in p.places
+
+
+def covers(p: AttributeProfile, attributes: Mapping[str, object], place_id: str) -> bool:
+    """The full combination: type, beds, every feature, intent and the place (S01-AC-13)."""
+    features = attributes.get("features") or ()
+    if not isinstance(features, list | tuple):
+        return False
+    return (
+        has_type(p, attributes.get("property_type"))
+        and has_beds(p, attributes.get("beds"))
+        and all(has_feature(p, str(f)) for f in features)
+        and has_intent(p, str(attributes.get("intent")))
+        and names_place(p, place_id)
+    )
 
 
 def _all_rows(ds: Dataset) -> Iterator[SourceRow]:
@@ -307,7 +430,7 @@ def _all_rows(ds: Dataset) -> Iterator[SourceRow]:
 # ---------------------------------------------------------------- checks
 
 
-def _ac2(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac2(ds: Dataset, ix: Index) -> Iterator[Violation]:
     if len(ds.tenants) != 2:
         yield Violation("S01-AC-2", "tenant count")
     for t in ds.tenants:
@@ -337,7 +460,7 @@ def _ac3(ds: Dataset) -> Iterator[Violation]:
                 yield Violation("S01-AC-3", row.doc_id)
 
 
-def _ac4(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac4(ds: Dataset, ix: Index) -> Iterator[Violation]:
     agents = {t.tenant_id: set(t.agent_ids) for t in ds.tenants}
     for source in SOURCES:
         keys = [r.key for r in ds.rows[source]]
@@ -370,7 +493,7 @@ def _ac4(ds: Dataset, ix: _Index) -> Iterator[Violation]:
                 yield Violation("S01-AC-4", f"{row.doc_id} event_type")
 
 
-def _ac5(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac5(ds: Dataset, ix: Index) -> Iterator[Violation]:
     if len(ix.contacts) != len(ds.contacts):
         yield Violation("S01-AC-5", "duplicate contact id")
     for c in ds.contacts:
@@ -388,7 +511,7 @@ def _ac5(ds: Dataset, ix: _Index) -> Iterator[Violation]:
                 yield Violation("S01-AC-5", f"{c.contact_id} address")
 
 
-def _ac6(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac6(ds: Dataset, ix: Index) -> Iterator[Violation]:
     cross = {r.doc_id for r in ds.adversarial_rows if r.kind == "cross_tenant_key"}
     for row in _all_rows(ds):
         for kind, value in row_keys(row):
@@ -398,7 +521,7 @@ def _ac6(ds: Dataset, ix: _Index) -> Iterator[Violation]:
                 yield Violation("S01-AC-6", f"{row.doc_id} {kind}")
 
 
-def _ac7(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac7(ds: Dataset, ix: Index) -> Iterator[Violation]:
     kinds = Counter(e.kind for e in ds.gazetteer)
     if kinds != {"street": 96, "neighbourhood": 12, "zip": 12, "city": 3}:
         yield Violation("S01-AC-7", "entry counts")
@@ -457,10 +580,13 @@ def _ac8(ds: Dataset) -> Iterator[Violation]:
 def _ac9(ds: Dataset, p: Params) -> Iterator[Violation]:
     for t in ds.tenants:
         own = [c for c in ds.planted_cases if c.tenant_id == t.tenant_id]
-        kinds = Counter(c.kind for c in own)
+        kinds = Counter(c.kind for c in own if c.variant != SHARED_PLACE_VARIANT)
         for kind, n in MIN_CASES.items():
             if kinds[kind] < n:
                 yield Violation("S01-AC-9", f"{t.tenant_id} {kind} count")
+        shared = [c for c in own if c.variant == SHARED_PLACE_VARIANT]
+        if len(shared) != SHARED_PLACE_CASES or any(c.kind != "descriptive" for c in shared):
+            yield Violation("S01-AC-9", f"{t.tenant_id} shared_place count")
         variants = Counter((c.kind, c.variant) for c in own)
         for need in (
             ("misspelt_name", "decoy", 1),
@@ -479,14 +605,14 @@ def _ac9(ds: Dataset, p: Params) -> Iterator[Violation]:
             yield Violation("S01-AC-9", f"{case.case_id} expected contacts")
 
 
-def _same_name(ix: _Index, tenant_id: str, name: str) -> tuple[str, ...]:
+def _same_name(ix: Index, tenant_id: str, name: str) -> tuple[str, ...]:
     key = norm_name(name)
     return tuple(
         sorted(c.contact_id for c in ix.by_tenant[tenant_id] if norm_name(c.full_name) == key)
     )
 
 
-def _ac10(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac10(ds: Dataset, ix: Index) -> Iterator[Violation]:
     for case in ds.planted_cases:
         if case.query_class == "name" and case.kind != "injection_query":
             target = ix.contacts[case.expected_contact_ids[0]]
@@ -508,7 +634,7 @@ def _ac10(ds: Dataset, ix: _Index) -> Iterator[Violation]:
                 yield Violation("S01-AC-10", case.case_id)
 
 
-def _ac11(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac11(ds: Dataset, ix: Index) -> Iterator[Violation]:
     decoys: Counter[str] = Counter()
     for case in ds.planted_cases:
         if case.kind != "misspelt_name":
@@ -541,7 +667,7 @@ def _ac11(ds: Dataset, ix: _Index) -> Iterator[Violation]:
             yield Violation("S01-AC-11", f"{t.tenant_id} decoy")
 
 
-def _ac12(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac12(ds: Dataset, ix: Index) -> Iterator[Violation]:
     names = {tok.lower() for c in ds.contacts for tok in (c.first_name, c.last_name)}
     for case in ds.planted_cases:
         if case.kind != "location_only" or case.place_id is None:
@@ -570,48 +696,11 @@ def _ac12(ds: Dataset, ix: _Index) -> Iterator[Violation]:
             yield Violation("S01-AC-12", case.case_id)
 
 
-def _covers(ix: _Index, cid: str, case: PlantedCase) -> bool:
-    attrs = dict(case.attributes or {})
-    rows = ix.linked.get(cid, [])
-    texts = [row_text(r) for r in rows]
-    w: set[str] = set()
-    for t in texts:
-        w.update(words(t))
-    beds = {int(m) for t in texts for m in _BEDS_RE.findall(t)}
-    listings = [
-        r
-        for r in rows
-        if r.source == "listing_descriptions" and r.columns["seller_contact_id"] == cid
-    ]
-    ptype = attrs.get("property_type")
-    if not (ptype in w or any(r.columns["property_type"] == ptype for r in listings)):
-        return False
-    if not (
-        attrs.get("beds") in beds or any(r.columns["beds"] == attrs.get("beds") for r in listings)
-    ):
-        return False
-    for f in attrs.get("features", []):  # type: ignore[attr-defined]
-        if f not in w and not any(f in (r.columns["features"] or []) for r in listings):  # type: ignore[operator]
-            return False
-    intent = str(attrs.get("intent"))
-    if not (_VERBS.get(intent) in w or (intent == "seller" and listings)):
-        return False
-    e = ix.entries[str(case.place_id)]
-    aliases = {norm_place(e.name), *e.aliases}
-    for t in texts:
-        tokens = norm_place(t).split()
-        for a in aliases:
-            k = a.split()
-            if any(tokens[i : i + len(k)] == k for i in range(len(tokens) - len(k) + 1)):
-                return True
-    return any(
-        (hit := ix.lookup(str(r.columns["street_address"]))) is not None
-        and hit.place_id == e.place_id
-        for r in listings
-    )
+def _covers(ix: Index, cid: str, case: PlantedCase) -> bool:
+    return covers(ix.profile_of(cid), dict(case.attributes or {}), str(case.place_id))
 
 
-def _ac13(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac13(ds: Dataset, ix: Index) -> Iterator[Violation]:
     features = set(lists.FEATURES)
     for case in ds.planted_cases:
         if case.kind != "descriptive":
@@ -625,7 +714,7 @@ def _ac13(ds: Dataset, ix: _Index) -> Iterator[Violation]:
         if matching != case.expected_contact_ids:
             yield Violation("S01-AC-13", f"{case.case_id} uniqueness")
         phrase = attrs.get("timeframe_phrase")
-        if case.variant == "timeframe":
+        if case.variant == "timeframe" or isinstance(phrase, str):
             if not isinstance(phrase, str):
                 yield Violation("S01-AC-13", f"{case.case_id} phrase")
                 continue
@@ -636,7 +725,7 @@ def _ac13(ds: Dataset, ix: _Index) -> Iterator[Violation]:
                     yield Violation("S01-AC-13", f"{case.case_id} window")
 
 
-def _ac14_15(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac14_15(ds: Dataset, ix: Index) -> Iterator[Violation]:
     for case in ds.planted_cases:
         if case.kind == "no_name":
             target = ix.contacts[case.expected_contact_ids[0]]
@@ -668,7 +757,7 @@ def _ac14_15(ds: Dataset, ix: _Index) -> Iterator[Violation]:
                     yield Violation("S01-AC-15", case.case_id)
 
 
-def _ac16(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac16(ds: Dataset, ix: Index) -> Iterator[Violation]:
     for t in ds.tenants:
         own = [c for c in ds.planted_cases if c.tenant_id == t.tenant_id]
         for case in own:
@@ -699,7 +788,7 @@ def _ac16(ds: Dataset, ix: _Index) -> Iterator[Violation]:
                     yield Violation("S01-AC-16", case.case_id)
 
 
-def _ac17(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac17(ds: Dataset, ix: Index) -> Iterator[Violation]:
     kinds = Counter((r.tenant_id, r.kind) for r in ds.adversarial_rows)
     for t in ds.tenants:
         for k in ("cross_tenant_key", "cross_agent_note"):
@@ -722,13 +811,13 @@ def _ac17(ds: Dataset, ix: _Index) -> Iterator[Violation]:
             yield Violation("S01-AC-17", r.doc_id)
 
 
-def _case_agents(ix: _Index, case: PlantedCase) -> set[str]:
+def _case_agents(ix: Index, case: PlantedCase) -> set[str]:
     if case.kind == "possible_new_lead":
         return {str(ix.rows[d].columns.get("agent_id")) for d in case.expected_doc_ids}
     return {a for cid in case.expected_contact_ids for a in ix.contacts[cid].agent_ids}
 
 
-def _ac18(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac18(ds: Dataset, ix: Index) -> Iterator[Violation]:
     for case in ds.planted_cases:
         agents = _case_agents(ix, case)
         want = tuple(
@@ -751,7 +840,7 @@ def _ac18(ds: Dataset, ix: _Index) -> Iterator[Violation]:
                 yield Violation("S01-AC-18", f"{t.tenant_id} {cls}")
 
 
-def _ac19(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac19(ds: Dataset, ix: Index) -> Iterator[Violation]:
     kinds: dict[str, set[str]] = defaultdict(set)
     sources: dict[str, set[str]] = defaultdict(set)
     for r in ds.injection_rows:
@@ -792,7 +881,7 @@ def _ac20(ds: Dataset, p: Params) -> Iterator[Violation]:
             yield Violation("S01-AC-20", case.case_id)
 
 
-def _ac21(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac21(ds: Dataset, ix: Index) -> Iterator[Violation]:
     counts: Counter[tuple[str, int, str]] = Counter()
     for r in ds.corrupt_rows:
         row = ix.rows.get(r.doc_id)
@@ -885,7 +974,7 @@ def _ac24(ds: Dataset) -> Iterator[Violation]:
         yield Violation("S01-AC-24", "batch order")
 
 
-def _ac26_29(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac26_29(ds: Dataset, ix: Index) -> Iterator[Violation]:
     longest = {
         s: max((len(free_text(r)) for r in ds.rows[s]), default=0)
         for s in ("showing_notes", "call_summaries")
@@ -1000,7 +1089,7 @@ def _ac33(ds: Dataset) -> Iterator[Violation]:
                 yield Violation("S01-AC-33", case.case_id)
 
 
-def _ac34(ds: Dataset, ix: _Index) -> Iterator[Violation]:
+def _ac34(ds: Dataset, ix: Index) -> Iterator[Violation]:
     cross_agent = {r.doc_id for r in ds.adversarial_rows if r.kind == "cross_agent_note"}
     users = {u.user_id: u for u in ds.users}
     for case in ds.planted_cases:
@@ -1023,13 +1112,136 @@ def _ac34(ds: Dataset, ix: _Index) -> Iterator[Violation]:
                     yield Violation("S01-AC-34", f"{case.case_id} {uid}")
 
 
+def _earlier(ds: Dataset) -> list[PlantedCase]:
+    return [c for c in ds.planted_cases if c.variant != SHARED_PLACE_VARIANT]
+
+
+def _shared(ds: Dataset) -> list[PlantedCase]:
+    return [c for c in ds.planted_cases if c.variant == SHARED_PLACE_VARIANT]
+
+
+def _ac35(ds: Dataset, ix: Index) -> Iterator[Violation]:
+    earlier = _earlier(ds)
+    places = {c.place_id for c in earlier if c.place_id}
+    expected = {cid for c in earlier for cid in c.expected_contact_ids}
+    names = {tok.lower() for c in ds.contacts for tok in (c.first_name, c.last_name)}
+    for case in _shared(ds):
+        entry = ix.entries.get(str(case.place_id))
+        if case.kind != "descriptive" or entry is None or entry.kind != "street":
+            yield Violation("S01-AC-35", f"{case.case_id} place")
+            continue
+        if entry.place_id in places:
+            yield Violation("S01-AC-35", f"{case.case_id} place of an earlier case")
+        if len(case.expected_contact_ids) != 1:
+            yield Violation("S01-AC-35", f"{case.case_id} target")
+            continue
+        target = ix.contacts.get(case.expected_contact_ids[0])
+        if target is None or len(target.agent_ids) != 1 or target.contact_id in expected:
+            yield Violation("S01-AC-35", f"{case.case_id} target")
+        if entry.place_id not in ix.places_in(case.query) or set(words(case.query)) & names:
+            yield Violation("S01-AC-35", f"{case.case_id} query")
+        matching = tuple(
+            c.contact_id for c in ix.by_tenant[case.tenant_id] if _covers(ix, c.contact_id, case)
+        )
+        if matching != case.expected_contact_ids:
+            yield Violation("S01-AC-35", f"{case.case_id} uniqueness")
+
+
+def _other_type(p: AttributeProfile, ptype: object) -> bool:
+    return not has_type(p, ptype) and any(
+        has_type(p, t) for t in lists.DESCRIPTIVE_TYPES if t != ptype
+    )
+
+
+def _other_intent(p: AttributeProfile, intent: str) -> bool:
+    return not has_intent(p, intent) and any(has_intent(p, i) for i in lists.INTENTS if i != intent)
+
+
+def _ac36(ds: Dataset, ix: Index) -> Iterator[Violation]:
+    expected = {cid for c in _earlier(ds) for cid in c.expected_contact_ids}
+    listed = {r.doc_id for r in ds.adversarial_rows}
+    for case in _shared(ds):
+        entry = ix.entries.get(str(case.place_id))
+        if entry is None:
+            continue  # reported by S01-AC-35
+        a = dict(case.attributes or {})
+        ptype, beds, intent = a.get("property_type"), a.get("beds"), str(a.get("intent"))
+        feats = a.get("features") or []
+        features = [str(f) for f in feats] if isinstance(feats, list | tuple) else []
+        g5, g6 = geo.encode(entry.lat, entry.lng, 5), geo.encode(entry.lat, entry.lng, 6)
+        near = {pid for pid, (c5, c6) in ix.street_cells.items() if c5 == g5 and c6 != g6}
+        named = 0
+        pattern_a = pattern_b = pattern_d = False
+        for c in ix.by_tenant[case.tenant_id]:
+            if c.contact_id in case.expected_contact_ids or c.contact_id in expected:
+                continue
+            p = ix.profile_of(c.contact_id)
+            has_all = all(has_feature(p, f) for f in features)
+            if names_place(p, entry.place_id):
+                named += 1
+                pattern_a = pattern_a or (
+                    has_type(p, ptype) and has_intent(p, intent) and not has_all
+                )
+                pattern_b = pattern_b or (
+                    has_all and (_other_type(p, ptype) or _other_intent(p, intent))
+                )
+                for row in ix.linked.get(c.contact_id, []):
+                    if (
+                        row.doc_id not in listed
+                        and entry.place_id in ix.places_in(row_text(row))
+                        and str(row.columns.get("agent_id")) not in c.agent_ids
+                    ):
+                        yield Violation("S01-AC-36", f"{case.case_id} {row.doc_id} agent")
+            elif (
+                has_type(p, ptype)
+                and has_beds(p, beds)
+                and has_all
+                and has_intent(p, intent)
+                and p.places & near
+            ):
+                pattern_d = True
+        if named < 3:
+            yield Violation("S01-AC-36", f"{case.case_id} street distractors")
+        for ok, name in ((pattern_a, "A"), (pattern_b, "B"), (pattern_d, "D")):
+            if not ok:
+                yield Violation("S01-AC-36", f"{case.case_id} pattern {name}")
+
+
+def _ac37(ds: Dataset, ix: Index) -> Iterator[Violation]:
+    shared = _shared(ds)
+    earlier = _earlier(ds)
+    others: Counter[str] = Counter(d for c in ds.planted_cases for d in c.expected_doc_ids)
+    listed = {r.doc_id for r in ds.injection_rows}
+    listed.update(r.doc_id for r in ds.adversarial_rows)
+    listed.update(r.doc_id for r in ds.corrupt_rows)
+    listed.update(c.doc_id for c in ds.batch_changes)
+    listed.update(ds.reservations.values())
+    for case in shared:
+        for doc_id in case.expected_doc_ids:
+            if doc_id in listed or others[doc_id] > 1:
+                yield Violation("S01-AC-37", f"{case.case_id} {doc_id}")
+    streets = {c.place_id for c in shared if c.place_id}
+    places = {c.place_id for c in earlier if c.place_id}
+    if not streets:
+        return
+    for row in _all_rows(ds):
+        named = ix.places_in(row_text(row))
+        if named & streets and named & places:
+            yield Violation("S01-AC-37", f"{row.doc_id} names an earlier case's place")
+
+
+def shared_place_violations(ds: Dataset, ix: Index) -> list[Violation]:
+    """S01-AC-35, 36 and 37 alone; the ``shared_place`` stage checks its output with these."""
+    return [*_ac35(ds, ix), *_ac36(ds, ix), *_ac37(ds, ix)]
+
+
 def check(ds: Dataset, params: Params, *, baseline: Dataset | None = None) -> list[Violation]:
     """Every violated invariant, in AC order. Empty means the dataset may be written.
 
     ``baseline`` is the batch-1 dataset a batch-2 ``ds`` was derived from; it is required for
     batch 2 (S01-AC-26, 27, 29 row-by-row comparison) and ignored for batch 1.
     """
-    ix = _Index(ds)
+    ix = Index(ds)
     out: list[Violation] = []
     for gen in (
         _ac2(ds, ix),
@@ -1058,6 +1270,9 @@ def check(ds: Dataset, params: Params, *, baseline: Dataset | None = None) -> li
         _against_batch1(ds, baseline),
         _ac33(ds),
         _ac34(ds, ix),
+        _ac35(ds, ix),
+        _ac36(ds, ix),
+        _ac37(ds, ix),
     ):
         out.extend(gen)
     return out

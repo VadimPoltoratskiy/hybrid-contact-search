@@ -108,3 +108,26 @@ def test_s05_ac26_unreachable_atlas_exits_3(
     assert "unreachable" in stdout
     assert "docker compose up -d --wait" in stdout
     assert stdout.splitlines()[-1] == "exit 3 (invalid run)"
+
+
+def test_s05_ac29_e2e_both_slices_measured(
+    eval_run_env: dict[str, str], eval_root: Path, eval_runs: dict[str, Any]
+) -> None:
+    run = _gated(eval_root, eval_runs)
+    report = run["report"]
+    labels = ("descriptive/shared_place", "descriptive/other")
+    modes = ("lexical", "semantic", "hybrid")
+    assert [(s["slice"], s["mode"]) for s in report["slices"]] == [
+        (label, mode) for label in labels for mode in modes
+    ]
+    for mode in modes:
+        cell = next(c for c in report["cells"] if (c["class"], c["mode"]) == ("descriptive", mode))
+        slices = [s for s in report["slices"] if s["mode"] == mode]
+        assert all(s["measured"] and s["n"] > 0 for s in slices), (mode, slices)
+        assert sum(s["n"] for s in slices) == cell["n"]
+    assert all("/" not in r["class"] for r in report["gate"]["rules"])
+    stdout = run["stdout"].splitlines()
+    slice_header = next(i for i, x in enumerate(stdout) if x.startswith("| slice "))
+    class_header = next(i for i, x in enumerate(stdout) if x.startswith("| class "))
+    gate_line = next(i for i, x in enumerate(stdout) if x.startswith("gate    "))
+    assert class_header < slice_header < gate_line

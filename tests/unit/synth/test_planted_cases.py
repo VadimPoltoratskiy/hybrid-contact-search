@@ -66,15 +66,18 @@ def test_s01_ac9_case_counts_and_fields(ds_b1: Dataset) -> None:
     assert len(ids) == len(set(ids))
     for tenant in ds_b1.tenants:
         own = [c for c in ds_b1.planted_cases if c.tenant_id == tenant.tenant_id]
-        kinds = Counter(c.kind for c in own)
+        kinds = Counter(c.kind for c in own if c.variant != "shared_place")
         for kind, n in MIN_COUNTS.items():
             assert kinds[kind] >= n, kind
         classes = Counter(c.query_class for c in own if c.kind != "injection_query")
         assert classes["name"] >= 7
         assert classes["typo"] >= 6
         assert classes["location_only"] >= 6
-        assert classes["descriptive"] >= 12
+        assert classes["descriptive"] >= 18
         variants = Counter((c.kind, c.variant) for c in own)
+        # Decision S01-Q14: exactly 6 shared_place descriptive cases, on top of the others.
+        assert variants[("descriptive", "shared_place")] == 6
+        assert sum(n for (k, v), n in variants.items() if v == "shared_place") == 6
         assert variants[("misspelt_name", "decoy")] >= 1
         assert variants[("location_only", "neighbour_cell")] >= 1
         assert variants[("location_only", "coarse")] >= 1

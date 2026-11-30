@@ -5,11 +5,15 @@ never read back from synth helpers.
 """
 
 import json
+import re
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from datetime import date
-from typing import Final
+from typing import Any, Final
 
+from contact_search.adapters.gazetteer import Gazetteer
+from contact_search.synth import gazetteer as synth_gazetteer
 from contact_search.synth.model import Dataset, SourceRow
 from tests.unit.synth import oracle
 
@@ -227,3 +231,102 @@ def check_six_word_runs(*datasets: Dataset) -> None:
             assert entry.name.lower() in q
             if attrs.get("timeframe_phrase"):
                 assert str(attrs["timeframe_phrase"]) in q
+
+
+# ---------------------------------------------------------------- attribute profiles
+
+BEDS_RE: Final = re.compile(r"(\d+)-bed")
+VERBS: Final[dict[str, str]] = {
+    "seller": "selling",
+    "buyer": "buying",
+    "renter": "renting",
+    "investor": "investing",
+}
+DESCRIPTIVE_TYPES: Final[tuple[str, ...]] = ("house", "condo", "townhouse")
+
+
+def system_gazetteer(ds: Dataset) -> Gazetteer:
+    """The system's gazetteer adapter over the dataset's (serialised) entries."""
+    doc = synth_gazetteer.to_document(ds.gazetteer)
+    entries = doc["entries"]
+    if not isinstance(entries, list):
+        raise TypeError("gazetteer document without entries")
+    return Gazetteer.from_entries(entries)
+
+
+@dataclass(frozen=True)
+class Profile:
+    """What a contact's linked, non-corrupt rows carry, recomputed with system helpers."""
+
+    words: frozenset[str]
+    beds: frozenset[int]
+    listings: tuple[Mapping[str, object], ...]
+    places: frozenset[str]
+
+    def has_type(self, ptype: object) -> bool:
+        return ptype in self.words or any(r["property_type"] == ptype for r in self.listings)
+
+    def has_beds(self, beds: object) -> bool:
+        return beds in self.beds or any(r["beds"] == beds for r in self.listings)
+
+    def has_feature(self, feature: str) -> bool:
+        return feature in self.words or any(
+            feature in (r["features"] or [])  # type: ignore[operator]
+            for r in self.listings
+        )
+
+    def has_intent(self, intent: str) -> bool:
+        return VERBS[intent] in self.words or (intent == "seller" and bool(self.listings))
+
+    def covers(self, attrs: Mapping[str, Any], place_id: str) -> bool:
+        return (
+            self.has_type(attrs["property_type"])
+            and self.has_beds(attrs["beds"])
+            and all(self.has_feature(f) for f in attrs["features"])
+            and self.has_intent(str(attrs["intent"]))
+            and place_id in self.places
+        )
+
+
+class Profiles:
+    """Per-contact profiles of one dataset: linked rows by the system's key normalisation,
+    places by the system gazetteer's ``scan`` and ``lookup``."""
+
+    def __init__(self, ds: Dataset, gz: Gazetteer) -> None:
+        self.ds = ds
+        self.gz = gz
+        index = KeyIndex(ds)
+        corrupt = corrupt_ids(ds)
+        self.linked: dict[str, list[SourceRow]] = defaultdict(list)
+        for row in all_rows(ds):
+            if row.doc_id in corrupt:
+                continue
+            for cid in index.linked(row):
+                self.linked[cid].append(row)
+        self._cache: dict[str, Profile] = {}
+
+    def places_in(self, text: str) -> set[str]:
+        return {m.place_id for _, _, m in self.gz.scan(text)}
+
+    def of(self, contact_id: str) -> Profile:
+        found = self._cache.get(contact_id)
+        if found is not None:
+            return found
+        rows = self.linked.get(contact_id, [])
+        words: set[str] = set()
+        beds: set[int] = set()
+        places: set[str] = set()
+        listings = []
+        for r in rows:
+            text = row_text(r)
+            words.update(oracle.words(text))
+            beds.update(int(m) for m in BEDS_RE.findall(text))
+            places |= self.places_in(text)
+            if r.source == "listing_descriptions" and r.columns["seller_contact_id"] == contact_id:
+                listings.append(r.columns)
+                hit = self.gz.lookup(str(r.columns["street_address"]))
+                if hit is not None:
+                    places.add(hit.place_id)
+        found = Profile(frozenset(words), frozenset(beds), tuple(listings), frozenset(places))
+        self._cache[contact_id] = found
+        return found

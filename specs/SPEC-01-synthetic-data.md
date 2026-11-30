@@ -2,7 +2,7 @@
 Status: approved
 Area: synth
 Phases: P01
-Owns: S01-AC-1..34   Depends on: SPEC-02 (A1 source contracts; consumes corrupt rows and batch 2 for AC-10, AC-11, AC-12), SPEC-03 (`hcs seed contacts` consumes the contacts file), SPEC-04 (`users.json` resolved to `AuthContext`, AC-3; injection queries for AC-4; locations for AC-5), SPEC-05 (golden set built from the manifest, P7), SPEC-06 (walk-through uses `users.json` and the manifest; S06-Q6, S06-Q7), ADR-009, ADR-010, ADR-002
+Owns: S01-AC-1..38   Depends on: SPEC-02 (A1 source contracts; consumes corrupt rows and batch 2 for AC-10, AC-11, AC-12), SPEC-03 (`hcs seed contacts` consumes the contacts file), SPEC-04 (`users.json` resolved to `AuthContext`, AC-3; injection queries for AC-4; locations for AC-5), SPEC-05 (golden set built from the manifest, P7), SPEC-06 (walk-through uses `users.json` and the manifest; S06-Q6, S06-Q7), ADR-009, ADR-010, ADR-002
 
 ## Context
 
@@ -30,7 +30,7 @@ Principles and rules that bind this area:
 | P4 incremental, idempotent | A second "updated" batch with re-saved rows, changed rows, a shrunk document, new rows and a corrupt row, inside a later `updated_at` window. | S01-AC-26..29 |
 | P5 cheapest step | Rows that rules can fully resolve and rows with leftover free text both exist, so SPEC-02 can show the LLM runs only for leftovers. | S01-AC-3 (column shapes), S01-AC-13 |
 | P6 evidence | Each planted case names the documents that should appear as evidence. | S01-AC-9 |
-| P7 no invented metrics | Expected contacts are derived by stated rules, ground truth never appears in the warehouse or CRM data, the manifest carries a digest of the planted cases so a change is detectable, planted queries never copy warehouse text, and the generator is isolated from the system it evaluates (ARCH-07). | S01-AC-23, S01-AC-25, S01-AC-32, S01-AC-33 |
+| P7 no invented metrics | Expected contacts are derived by stated rules, ground truth never appears in the warehouse or CRM data, the manifest carries a digest of the planted cases so a change is detectable, planted queries never copy warehouse text, and the generator is isolated from the system it evaluates (ARCH-07). Since 2026-11-30 a `shared_place` descriptive variant puts each case's place in the linked documents of partially matching distractor contacts, so the descriptive score is no longer flattered by a place that only the target's documents name, and it is added without changing any existing case or row (Decision S01-Q14). | S01-AC-23, S01-AC-25, S01-AC-32, S01-AC-33, S01-AC-35..S01-AC-38 |
 | D8 | Every non-corrupt row has an `agent_id`; the only rows without one are planted corrupt rows. | S01-AC-4, S01-AC-21 |
 | D11 | No Faker: names, streets and phrases come from seeded in-repo lists. | S01-AC-25 |
 | A.4 | `users.json` with one team lead and one restricted agent per tenant. | S01-AC-8 |
@@ -132,6 +132,10 @@ All criteria are spec-local.
 | S01-AC-32 | The system shall record in the manifest the seed, `today`, batch, per-batch `updated_at` windows, row counts per tenant, source and batch that equal the counts in the written tables, and a `planted_digest` equal to the SHA-256 of the canonical JSON of `planted_cases`. |
 | S01-AC-33 | The system shall make no planted query share a run of 6 or more consecutive words (compared case-insensitively) with the text of any warehouse row, and shall express each `descriptive` case's attributes in its query only through the attribute terms (feature, beds, property type, intent verb, place, timeframe phrase) in wording not taken from any warehouse row. |
 | S01-AC-34 | The system shall give every contact that a row listed in a planted case's `expected_doc_ids` identifies exactly one entry in `agent_ids`, write every such row with that agent as its `agent_id` (for `possible_new_lead` cases, an agent of the case's tenant), and list no `cross_agent_note` row in any `expected_doc_ids`, so that under source-row-owner chunk visibility (S02-Q6) every user in `visible_to_user_ids` can see the expected evidence of each expected contact it can see. |
+| S01-AC-35 | The system shall plant per tenant exactly 6 `descriptive` cases with variant `shared_place` (Contracts "Shared-place descriptive cases"), each with a `place_id` of a gazetteer street that is the place of no planted case outside this variant, a target contact that has exactly one `agent_ids` entry and is in the `expected_contact_ids` of no case outside this variant, attributes (property type, beds, features, intent, and a timeframe phrase when present) whose full combination with the place matches the linked documents of exactly one contact of the tenant, the target (S01-AC-13), every evidence event date inside the phrase's window of Contracts "Timeframe phrases" when a timeframe phrase is present, and a query that names the street, follows S01-AC-33 and contains no person-name token. |
+| S01-AC-36 | The system shall give every `shared_place` case at least 3 distractor contacts of the tenant, other than its target and in the `expected_contact_ids` of no case outside this variant, whose linked documents name the case's street, among them at least one whose linked documents carry the case's property type and intent but lack at least one of the case's features, and at least one whose linked documents carry all of the case's features but a different property type or a different intent; and at least one further distractor contact whose linked documents carry the case's property type, beds, features and intent, name a street whose geohash5 cell equals the case street's and whose geohash6 cell differs from it, and do not name the case's street; every distractor row shall link to its distractor by a contact key, carry an `agent_id` from that distractor's `agent_ids`, and use only controlled-vocabulary attribute terms. |
+| S01-AC-37 | The system shall draw every choice for the `shared_place` cases and their rows from a random stream derived from the seed that no other part of the generation draws from, and shall write those rows only by overwriting the content of free background rows (batch-1 rows listed in no planted case's `expected_doc_ids` and in no `injection_rows`, `adversarial_rows`, `corrupt_rows` or `batch_changes` entry of either batch, and linked to no contact in the `expected_contact_ids` of a case outside this variant), keeping each overwritten row's key, `tenant_id` and batch-1 `updated_at` window and naming in it no place of a planted case outside this variant, so that the contacts file, the gazetteer, `users.json`, every row not overwritten, `row_counts` and every manifest entry other than the added `planted_cases` entries and `planted_digest` are byte-identical to the output of the generator without this variant for the same seed, batch and `today`. |
+| S01-AC-38 | If the generator cannot satisfy S01-AC-35, S01-AC-36 or S01-AC-37 for a seed (too few free background rows, no street of the required geohash5 and geohash6 relation, or a second contact matching a case's full attribute combination), then the system shall exit with status 1 and a message naming the invariant, and shall leave the artifact set in `HCS_DATA_DIR` as S01-AC-30 states. |
 
 ## Diagrams
 
@@ -146,7 +150,8 @@ flowchart TB
   B --> P["planted cases: names, typos, locations, descriptive, no-name, new leads, duplicates, twins"]
   P --> X["adversarial rows: injection, cross-tenant key, cross-agent note"]
   X --> K["corrupt rows per format"]
-  K --> Q{"batch = 2?"}
+  K --> SP["shared_place descriptive cases: own seeded stream, overwrite free background rows only"]
+  SP --> Q{"batch = 2?"}
   Q -- yes --> U["apply batch-2 changes"]
   Q -- no --> V
   U --> V{"all invariants hold?"}
@@ -510,8 +515,10 @@ Field rules:
   `descriptive`). `exact_name`, `duplicate_contact` and `cross_tenant_twin` are `name`;
   `misspelt_name` is `typo`; `no_name`, `possible_new_lead` and `descriptive` are `descriptive`;
   `injection_query` takes the class of its `base_case_id`.
-- `variant` (optional): `neighbour_cell`, `coarse` (location_only), `timeframe` (descriptive),
-  `decoy` (misspelt_name).
+- `variant` (optional): `neighbour_cell`, `coarse` (location_only), `timeframe`, `shared_place`
+  (descriptive; one variant per case, so a `shared_place` case that carries a timeframe phrase
+  keeps variant `shared_place`), `decoy` (misspelt_name). Descriptive cases planted before
+  Decision S01-Q14 keep their variant or its absence.
 - `expected_contact_ids`: sorted; empty only for `possible_new_lead`.
 - `expected_doc_ids`: sorted doc ids of the rows that carry the planted signal (evidence
   candidates, P6); empty for name-class cases.
@@ -548,11 +555,67 @@ Minimum counts per tenant (Decision S01-Q2); S01-AC-9 checks them.
 | `name` | `exact_name` 4, `duplicate_contact` 2, `cross_tenant_twin` 1 | 7 |
 | `typo` | `misspelt_name` 6, at least 1 with variant `decoy` | 6 |
 | `location_only` | `location_only` 6, at least 1 `neighbour_cell` and at least 1 `coarse` | 6 |
-| `descriptive` | `descriptive` 6 (at least 2 `timeframe`), `no_name` 3, `possible_new_lead` 3 | 12 |
+| `descriptive` | `descriptive` 6 without variant `shared_place` (at least 2 `timeframe`), `descriptive` exactly 6 with variant `shared_place` (Decision S01-Q14), `no_name` 3, `possible_new_lead` 3 | 18 |
 | class of the base case | `injection_query` 2 | 2 |
 
 A `fine` location case's 9-cell ring, and a `coarse` case's zip or city, hold 1 to 5 contacts of
-the tenant (S01-AC-12). With 33 cases per tenant, a run plants 66 cases.
+the tenant (S01-AC-12). With 39 cases per tenant, a run plants 78 cases (66 before Decision
+S01-Q14; the 12 `shared_place` cases are the only addition).
+
+### Shared-place descriptive cases (Decision S01-Q14)
+
+A `shared_place` case is a `descriptive` case whose place is not unique to the target's
+documents. Its manifest entry has the same fields as any `descriptive` case; only `variant`
+differs. Example (values illustrative):
+
+```json
+{
+  "case_id": "pc_brk_001_descriptive_07",
+  "tenant_id": "brk_001",
+  "kind": "descriptive",
+  "variant": "shared_place",
+  "query_class": "descriptive",
+  "query": "buyer hunting for a 2-bed condo with a garage on Juniper Row",
+  "expected_contact_ids": ["c_10088"],
+  "expected_doc_ids": ["open_house_signins:S-0731", "showing_notes:84310"],
+  "visible_to_user_ids": ["usr_001_lead"],
+  "place_id": "st_0047",
+  "attributes": { "property_type": "condo", "beds": 2, "features": ["garage"],
+                  "intent": "buyer" },
+  "base_case_id": null
+}
+```
+
+- Case ids continue the tenant's `descriptive` numbering after the highest existing
+  `descriptive` case number; no existing case id changes.
+- Place: a gazetteer street that is the place of no planted case outside this variant
+  (S01-AC-35). The query names it with the street name or an alias, together with the attribute
+  terms only (S01-AC-33).
+- Ground truth: the full combination (place, property type, beds, features, intent, timeframe
+  when present) matches the linked documents of exactly one contact of the tenant, the target;
+  uniqueness holds at the full-combination level only, never at the place level (S01-AC-13,
+  S01-AC-35). `expected_doc_ids` lists the target's rows that carry the combination; distractor
+  rows are never listed.
+- "Linked documents" of a contact are the rows whose contact key (`contact_id`,
+  `seller_contact_id`, email or phone) identifies it. A document may name the street as the place
+  of a showing, a listing or a sign-in; the target and the distractors need not live on it.
+
+Distractor patterns per case (S01-AC-36). Each distractor differs from the case in at least one
+attribute of the full combination:
+
+| Pattern | Linked documents carry | Differs by | Minimum per case |
+|---|---|---|---|
+| Same street, missing feature | case street, property type, intent | lacks at least one case feature | 1 |
+| Same street, other type or intent | case street, every case feature | property type or intent | 1 |
+| Same street, any other partial match | case street | at least one attribute of the combination | so that at least 3 distractors name the case street |
+| Neighbouring street | property type, beds, features, intent | a street with the same geohash5 cell and a different geohash6 cell; never the case street | 1 |
+
+Isolation (S01-AC-37): the variant's choices come from its own seeded stream, and its rows only
+overwrite the content of free background rows of batch 1, so every existing planted case, its
+rows, every other manifest entry, `row_counts`, the contacts file, the gazetteer and `users.json`
+stay byte-identical for the same seed, batch and `today`. The manifest changes only by the added
+`planted_cases` entries and the resulting `planted_digest`. Batch 2 changes none of the
+overwritten rows, because rows listed in `batch_changes` are never free background rows.
 
 ### Corrupt rows
 
@@ -629,7 +692,7 @@ source=email_log rows=500 corrupt=2 injection=2
 source=open_house_signins rows=240 corrupt=2 injection=2
 source=listing_descriptions rows=120 corrupt=2 injection=2
 source=crm_activity rows=600 corrupt=2 injection=2
-planted_cases=66 planted_digest=sha256:9f2c...
+planted_cases=78 planted_digest=sha256:9f2c...
 ```
 
 Exit codes: 0 success; 2 usage error (bad or missing flag); 1 invalid `HCS_TODAY`, invariant
@@ -661,6 +724,11 @@ violation or write failure. Error messages name the cause and never include a to
 | A seed whose descriptive template would echo a note sentence | Never generated (S01-AC-33); if the check fails, exit 1 without writing (S01-AC-30). |
 | Injection row text that looks like a valid JSON payload of another tenant | Still a well-formed row of its own tenant; never listed as corrupt (S01-AC-19). |
 | Query longer than `HCS_QUERY_MAX_LEN` | Never generated (S01-AC-20, S01-AC-22 limits); oversized-query handling is SPEC-04's. |
+| `shared_place` street has no street in the same geohash5 cell and a different geohash6 cell | Another street is chosen from the variant's own stream; if no street qualifies, exit 1 without writing (S01-AC-38). |
+| A distractor's documents happen to match a `shared_place` case's full combination | Never generated: each distractor differs in at least one attribute (S01-AC-36); if the uniqueness check still fails, exit 1 (S01-AC-35, S01-AC-38). |
+| Too few free background rows for the variant's rows | Exit 1 without writing (S01-AC-37, S01-AC-38); no existing planted row, listed row or batch-2 row is ever overwritten instead. |
+| `--batch 2` with `shared_place` cases | The overwritten rows are never in `batch_changes`, so they and every `shared_place` expectation are the same in both batches (S01-AC-29, S01-AC-37). |
+| Artifact set generated before Decision S01-Q14 | Differs only in the overwritten background rows, the added `planted_cases` entries and `planted_digest`; an ingest state built from it must be rebuilt for the new rows to be searchable (SPEC-02's concern). |
 
 ## Untrusted-input handling
 
@@ -702,6 +770,7 @@ The IDs are kept so references from other specs and plans stay valid.
 | S01-Q11 | Token = `hcs_` + 43 URL-safe base64 characters (32 bytes from the seeded generator), deterministic per seed, accepted for the local pet project only. Folded into S01-AC-8 and the `users.json` contract. |
 | S01-Q12 | SPEC-05 copies the manifest `query_class` into its golden `class`, turns `injection_query` cases into `adversarial` rows with the base case's query as `base_query`, and lists `possible_new_lead` cases as informational (SPEC-05 Contracts). SPEC-06 reads `query`, `query_class`, `expected_contact_ids`, `expected_doc_ids` and `visible_to_user_ids`. |
 | S01-Q13 | UX extras (`--scale`, configurable tenant count, printing tokens, human-readable case list) are out of scope; the walk-through reads `users.json` and `manifest.json` directly. Folded into Non-goals. |
+| S01-Q14 | 2026-11-30, user-approved (option 2). Evidence: the SPEC-04 degraded branch (S04-AC-63, S04-AC-64) looks up contacts by home address near the place, but a descriptive target is usually linked to chunks at the place (showing, listing, sign-in) rather than living there: only 2 of 22 ranked descriptive targets (H-008, P-pc_brk_002_descriptive_04) are in the place contact set (median size 5, maximum 7), and exactly those 2 recovered under a forced degrade. A simulated model-free chunk lookup (tenant scope plus the place's geohash6 cells widened to geohash5, contacts ranked by rule-recognised feature, type and intent matches) put every target at rank 1 (22/22), which is not evidence: S01-AC-13 and the current planting make each descriptive case unique on a place that no other keyed row names, so strict cells hold 1 to 5 contacts, and the same construction flatters the normal descriptive score (MRR 0.977). Decision: add a `descriptive` variant `shared_place`, 6 cases per tenant, on a street that the linked documents of at least 3 partially matching distractor contacts also name, plus a same-geohash5 neighbouring-street distractor; uniqueness holds at the full-combination level only. The variant uses its own seeded stream and overwrites only free background rows, so every existing case, row, manifest entry and expected answer stays byte-identical; the planted-case counts and `planted_digest` change. The hand-labelled golden file's query rows are not modified (SPEC-05 Decision S05-Q14). Folded into S01-AC-35..S01-AC-38, Contracts "Manifest" (`variant`), "Planted-case counts", "Shared-place descriptive cases", the generation diagram and edge cases. |
 
 ## Traceability
 
@@ -741,6 +810,10 @@ The IDs are kept so references from other specs and plans stay valid.
 | S01-AC-32 | DESIGN 5 "planted cases listed in a manifest"; constitution P7 | `test_s01_ac32_*` | hermetic |
 | S01-AC-33 | Constitution P7 (no flattering of the eval); DESIGN 6 golden set; Decision S01-Q10 | `test_s01_ac33_*` | hermetic |
 | S01-AC-34 | Constitution P2, P6; DESIGN 6 access control "including through evidence"; SPEC-02 S02-Q6 (row owner only); Decision S01-Q8 | `test_s01_ac34_*` | hermetic |
+| S01-AC-35 | DESIGN 2.1 descriptive recall, 6 golden set; constitution P7; Decision S01-Q14 | `test_s01_ac35_*` | hermetic |
+| S01-AC-36 | DESIGN 6 golden set; ADR-002 (geohash6 cell, geohash5 widening); constitution P7; Decision S01-Q14 | `test_s01_ac36_*` | hermetic |
+| S01-AC-37 | BLUEPRINT A.10 (seeded randomness); constitution P7 (stable golden set); Decision S01-Q14 | `test_s01_ac37_*` | hermetic |
+| S01-AC-38 | Constitution P4 spirit (no partial state); S01-AC-30; Decision S01-Q14 | `test_s01_ac38_*` | hermetic |
 
 ## Verification
 
@@ -786,3 +859,7 @@ definitions, which tests may import even though synth may not (ARCH-07).
 | S01-AC-32 | `-k s01_ac32_`: manifest counts equal counts read from the tables; `planted_digest` recomputed from `planted_cases` matches. |
 | S01-AC-33 | `-k s01_ac33_`: for every planted query, lower-case its words and check that no run of 6 consecutive words occurs in the lower-cased text of any warehouse row (all text-bearing columns and `crm_activity` payload text, both batches); every `descriptive` query contains its case's attribute terms. |
 | S01-AC-34 | `-k s01_ac34_`: for every planted case, each `expected_doc_ids` row resolves to a contact with exactly one `agent_ids` entry equal to the row's `agent_id` (for `possible_new_lead`, the row's `agent_id` is an agent of the tenant); no `adversarial_rows` doc id with kind `cross_agent_note` appears in any `expected_doc_ids`; every user in `visible_to_user_ids` has the `agent_id` of each expected doc row of the contacts it can see in its `visible_agent_ids`. |
+| S01-AC-35 | `-k s01_ac35_`: per tenant exactly 6 `descriptive` cases with variant `shared_place`; each `place_id` is a street entry used by no case outside the variant; recompute the contacts whose linked documents match the full combination: exactly the target; the target has one agent and appears in no other case's expected ids; timeframe evidence dates inside the window; the query names the street, carries the attribute terms and no name token. |
+| S01-AC-36 | `-k s01_ac36_`: for every `shared_place` case, recompute from the tables and the gazetteer (system geohash) the other contacts whose linked documents name the street: at least 3, including the missing-feature and the other-type-or-intent patterns; at least one neighbouring-street distractor with equal geohash5 and different geohash6; each distractor row's `agent_id` is in that distractor's `agent_ids`; no distractor is an expected contact of a case outside the variant. |
+| S01-AC-37 | `-k s01_ac37_`: against reference data recorded from the generator before Decision S01-Q14 at seed 42 and `HCS_TODAY=2026-06-01` for both batches (per-artifact SHA-256 of the contacts file, gazetteer and `users.json`; per-row digests of every table; canonical JSON of every planted case and every other manifest entry), every artifact other than the tables and the manifest is byte-identical, every row not overwritten is identical, every overwritten row was a free background row and kept its key, `tenant_id` and window, `row_counts` are equal, and the manifest differs only by the added `shared_place` entries and `planted_digest`. |
+| S01-AC-38 | `-k s01_ac38_`: a generation forced to lack free background rows, and one whose gazetteer offers no qualifying neighbouring street, each exit 1 naming the invariant, and the previous artifact set is unchanged byte for byte. |

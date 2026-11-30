@@ -1,7 +1,11 @@
-"""P05-T7: exit codes, report shape and stdout rendering (S05-AC-14, S05-AC-17, S05-AC-18)."""
+"""P05-T7: exit codes, report shape and stdout rendering (S05-AC-14, S05-AC-17, S05-AC-18).
+
+P05b-T3: the informational ``slices`` member and the stdout slice table (S05-AC-29).
+"""
 
 import itertools
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +19,7 @@ from contact_search.eval.report import (
     GateOutcome,
     Problem,
     ReportHeader,
+    SliceCell,
     build_report,
     exit_line,
     render_json,
@@ -35,6 +40,7 @@ TOP_KEYS = [
     "golden",
     "modes",
     "cells",
+    "slices",
     "rows",
     "new_lead_cases",
     "gate",
@@ -76,7 +82,27 @@ def _cell(cls: str, mode: str, value: float | None) -> Cell:
     )
 
 
-def _report(gate: GateOutcome, provider: str = "fake", code: int = 0) -> dict[str, Any]:
+def _slice(label: str, mode: str, value: float | None) -> SliceCell:
+    return SliceCell(
+        slice=label,
+        cls="descriptive",
+        mode=mode,
+        n=0 if value is None else 2,
+        recall_at_10=value,
+        mrr=value,
+        ndcg_at_10=value,
+        degraded=1,
+        errors=0,
+        measured=value is not None,
+    )
+
+
+def _report(
+    gate: GateOutcome,
+    provider: str = "fake",
+    code: int = 0,
+    slices: Sequence[SliceCell] = (),
+) -> dict[str, Any]:
     cells = [_cell("descriptive", "hybrid", 0.123456789), _cell("descriptive", "semantic", None)]
     safety = SafetySummary()
     safety.checks["access_control"] = 7
@@ -85,6 +111,7 @@ def _report(gate: GateOutcome, provider: str = "fake", code: int = 0) -> dict[st
         header=_header(provider),
         modes=["lexical", "hybrid"],
         cells=cells,
+        slices=slices,
         rows=[],
         new_lead_cases=[],
         gate=gate,
@@ -190,3 +217,79 @@ def test_s05_ac18_stdout_order_and_header() -> None:
     assert lines[-1] == "exit 4 (safety violation)"
     not_measured = render_stdout(_report(GateOutcome(False, None, reason="invalid run")), None)
     assert "gate    NOT MEASURED  invalid run" in not_measured
+
+
+# ---------------------------------------------------------------- S05-AC-29
+
+
+_SLICES = [
+    _slice(label, mode, value)
+    for label, value in (("descriptive/shared_place", 0.25), ("descriptive/other", None))
+    for mode in ("lexical", "semantic", "hybrid")
+]
+_SLICE_HEADER = [
+    "| slice                    | mode     | n   | recall@10 | MRR    "
+    "| nDCG@10 | degraded | errors |",
+    "|--------------------------|----------|-----|-----------|--------"
+    "|---------|----------|--------|",
+]
+_NM = "not measured"
+
+
+def test_s05_ac29_slice_keys_and_order() -> None:
+    report = _report(GateOutcome(False, None, reason="r"), slices=_SLICES)
+    assert list(report).index("slices") == list(report).index("cells") + 1
+    assert [(s["slice"], s["mode"]) for s in report["slices"]] == [
+        (label, mode)
+        for label in ("descriptive/shared_place", "descriptive/other")
+        for mode in ("lexical", "semantic", "hybrid")
+    ]
+    for entry in report["slices"]:
+        assert list(entry) == [
+            "slice",
+            "class",
+            "mode",
+            "n",
+            "recall_at_10",
+            "mrr",
+            "ndcg_at_10",
+            "degraded",
+            "errors",
+            "measured",
+        ]
+        assert entry["class"] == "descriptive"
+    other = report["slices"][3]
+    assert other["measured"] is False
+    assert other["n"] == 0
+    assert other["mrr"] is None
+    assert report["report_version"] == "1"  # additive member (S05-Q16)
+    assert json.loads(render_json(report))["slices"] == report["slices"]
+
+
+def test_s05_ac29_stdout_slice_table_after_class_table() -> None:
+    rule = GateRuleResult("descriptive", "mrr", "hybrid > lexical", 0.5, 0.25, True)
+    lines = render_stdout(
+        _report(GateOutcome(True, True, rules=(rule,)), slices=_SLICES), Path("o.json")
+    )
+    class_header = lines.index(
+        "| class         | mode     | n   | recall@10 | MRR    | nDCG@10 | degraded | errors |"
+    )
+    start = lines.index(_SLICE_HEADER[0])
+    gate = next(i for i, line in enumerate(lines) if line.startswith("gate    "))
+    assert class_header < start < gate
+    assert lines[start - 1] == ""
+    assert lines[start + 1] == _SLICE_HEADER[1]
+    # requested modes only (lexical, hybrid), then a blank line, then the gate line
+    assert lines[start + 2 : gate] == [
+        "| descriptive/shared_place | lexical  | 2   | 0.2500    | 0.2500 | 0.2500  "
+        "| 1        | 0      |",
+        "| descriptive/shared_place | hybrid   | 2   | 0.2500    | 0.2500 | 0.2500  "
+        "| 1        | 0      |",
+        f"| descriptive/other        | lexical  | 0   | {_NM} | {_NM} | {_NM} "
+        "| 1        | 0      |",
+        f"| descriptive/other        | hybrid   | 0   | {_NM} | {_NM} | {_NM} "
+        "| 1        | 0      |",
+        "",
+    ]
+    assert lines[gate] == "gate    PASS  (1 rules)"
+    assert all(len(line) == len(_SLICE_HEADER[0]) for line in lines[start : start + 4])

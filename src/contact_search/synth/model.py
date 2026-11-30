@@ -61,6 +61,9 @@ KIND_CLASS: Final[Mapping[str, str]] = {
     "possible_new_lead": "descriptive",
 }
 
+# The descriptive variant whose place is shared with distractor contacts (Decision S01-Q14).
+SHARED_PLACE_VARIANT: Final = "shared_place"
+
 QUERY_CLASSES: Final[tuple[str, ...]] = ("name", "typo", "location_only", "descriptive")
 
 DEFECT_REASON: Final[Mapping[str, str]] = {

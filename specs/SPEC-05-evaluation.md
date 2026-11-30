@@ -2,7 +2,7 @@
 Status: approved
 Area: eval
 Phases: P05
-Owns: S05-AC-1..28   Depends on: SPEC-01 (manifest, planted cases, `users.json`, synth ground truth, seed determinism), SPEC-02 (AC-10, AC-11, AC-12; `embedding_model` on chunks), SPEC-03 (index apply and wait, D14 dimension guard, searchable counts), SPEC-04 (AC-1, AC-3, AC-4, AC-6, AC-7, AC-8, AC-9, AC-13; lexical baseline D9; explain D6), ADR-003, ADR-007, ADR-008, ADR-011, ADR-012
+Owns: S05-AC-1..29   Depends on: SPEC-01 (manifest, planted cases, `users.json`, synth ground truth, seed determinism), SPEC-02 (AC-10, AC-11, AC-12; `embedding_model` on chunks), SPEC-03 (index apply and wait, D14 dimension guard, searchable counts), SPEC-04 (AC-1, AC-3, AC-4, AC-6, AC-7, AC-8, AC-9, AC-13; lexical baseline D9; explain D6), ADR-003, ADR-007, ADR-008, ADR-011, ADR-012
 
 ## Context
 
@@ -37,6 +37,9 @@ generation (SPEC-01); it consumes them.
 - Three retrieval modes, `lexical` (the flag-off baseline, D9), `semantic` (vector retrieval
   only) and `hybrid` (the production query path), run over the same rows as the same callers.
 - Exact, unit-tested formulas for recall@10, MRR and nDCG@10, aggregated per class × mode.
+- An informational per-variant slice table for every mode, at least `descriptive/shared_place`
+  against `descriptive/other`, so the harder SPEC-01 `shared_place` cases are visible on their
+  own; slices never enter the gate (S05-AC-29, Decision S05-Q14).
 - A release gate with fixed rules and defined exit codes.
 - A deterministic report that names provider, models, database, dataset seed and evaluation
   date, plus golden-set fingerprints (P7).
@@ -104,6 +107,7 @@ Numbers and rules in this spec that come from a recorded decision are marked wit
 | S05-AC-26 | If Atlas is unreachable, an index is not queryable, searchable counts do not converge within the SPEC-03 wait timeout, the vector index dimensions differ from `HCS_EMBED_DIMS` (D14), indexed chunks carry an `embedding_model` other than the configured embedder's identifier, or a relevant contact id is absent from `contacts`, then the system shall name the failed precondition and the `hcs` command that fixes it, run no mode, and exit with the invalid-run code. |
 | S05-AC-27 | If a query raises an error in any mode (an error, not a `degraded` response), then the system shall record the error with `query_id` and mode, continue with the remaining rows, mark the metrics and the gate verdict as not measured, and exit with the invalid-run code. |
 | S05-AC-28 | When a response is marked `degraded`, the system shall score it as returned and count it in the degraded column of its class × mode cell (S05-Q5). |
+| S05-AC-29 | The system shall report, for every requested mode, the `descriptive` class split into the slices `descriptive/shared_place` (planted rows whose manifest case has variant `shared_place`, SPEC-01 S01-AC-35) and `descriptive/other` (every other `descriptive` row, planted or hand), each slice × mode with `n`, recall@10, MRR, nDCG@10, degraded and error counts aggregated as S05-AC-14, in the JSON report and as a second Markdown table on standard output after the class table, while every class × mode cell stays computed over all rows of its class and no slice enters the gate (S05-AC-15) (S05-Q14). |
 
 ## Diagrams
 
@@ -240,6 +244,12 @@ The harness converts each entry of the SPEC-01 manifest `planted_cases` into a g
   among the `possible_new_leads` chunk `doc_id`s in that mode (S05-Q9).
 - Planted fingerprint: SHA-256 of the derived planted rows serialised as canonical JSON (keys
   sorted, rows sorted by `query_id`, no insignificant whitespace, UTF-8).
+- Slice label (S05-AC-29, S05-Q14): the harness also reads the case's optional `variant`. A
+  `descriptive` planted row whose case has variant `shared_place` belongs to slice
+  `descriptive/shared_place`; every other `descriptive` row, including every hand row, belongs to
+  `descriptive/other`. The label is not a field of the derived golden row, so the field set and
+  the fingerprint definition above are unchanged; the fingerprint value changes because the
+  manifest gains the `shared_place` rows (SPEC-01 Decision S01-Q14; see S05-Q15).
 
 ### Synth ground truth (consumed from SPEC-01)
 
@@ -281,6 +291,10 @@ security scope it applied and the validated parsed filter (closed schema, DESIGN
     {"class": "descriptive", "mode": "hybrid", "n": 0, "recall_at_10": 0.0, "mrr": 0.0,
      "ndcg_at_10": 0.0, "degraded": 0, "errors": 0, "repeated_ids": 0}
   ],
+  "slices": [
+    {"slice": "descriptive/shared_place", "class": "descriptive", "mode": "hybrid", "n": 0,
+     "recall_at_10": 0.0, "mrr": 0.0, "ndcg_at_10": 0.0, "degraded": 0, "errors": 0}
+  ],
   "rows": [
     {"query_id": "H-007", "class": "descriptive", "mode": "hybrid", "first_relevant_rank": null,
      "recall_at_10": 0.0, "rr": 0.0, "ndcg_at_10": 0.0, "degraded": false, "router_class": "<query_class>"}
@@ -304,6 +318,11 @@ security scope it applied and the validated parsed filter (closed schema, DESIGN
   standard output shows 4 decimals.
 - A cell not measured has `"n": 0` and `null` metrics plus `"measured": false`; an invalid run
   has `"gate": {"evaluated": false, "passed": null, "reason": "<why>"}` (S05-AC-19).
+- Slice order (S05-AC-29): `descriptive/shared_place`, then `descriptive/other`; within a slice,
+  modes lexical, semantic, hybrid. Slice metrics are the arithmetic mean over the slice's rows
+  (S05-AC-14). A slice with no rows, or a mode not measured, follows the not-measured rule above
+  (`"n": 0`, `null` metrics, `"measured": false`). Slices are informational: the `gate` object
+  never contains a slice rule, and every `cells` entry for `descriptive` covers both slices.
 - `router_class` copies the response's `query_class` (the router decision, SPEC-04), which is a
   different vocabulary from the golden `class`. It is informational.
 - Never present: bearer tokens, `OPENAI_API_KEY`, query embeddings, passage or explanation text
@@ -321,13 +340,19 @@ NOTICE  provider fake: these numbers measure the deterministic fakes, not OpenAI
 | name          | lexical  | <n> | <v>       | <v>    | <v>     | <n>      | <n>    |
 | ...           | ...      |     |           |        |         |          |        |
 
+| slice                    | mode     | n   | recall@10 | MRR    | nDCG@10 | degraded | errors |
+|--------------------------|----------|-----|-----------|--------|---------|----------|--------|
+| descriptive/shared_place | lexical  | <n> | <v>       | <v>    | <v>     | <n>      | <n>    |
+| ...                      | ...      |     |           |        |         |          |        |
+
 gate    FAIL  descriptive mrr: hybrid <v> > lexical <v> is false
 safety  access_control 0/<checks>  explain 0/<checks>  adversarial 0/<checks>
 report  <out path>
 exit 1 (gate failed)
 ```
 
-The table is Markdown so S6 can paste it into `EVAL-REPORT.md` unchanged.
+Both tables are Markdown so S6 can paste them into `EVAL-REPORT.md` unchanged. The slice table
+(S05-AC-29) follows the class table and is informational; the gate line reads only class cells.
 
 ## Edge cases
 
@@ -365,6 +390,9 @@ The table is Markdown so S6 can paste it into `EVAL-REPORT.md` unchanged.
 | Adversarial row: injection adds a `tenant_id` or widens agents in the parse | Dropped by validation (AC-4); the trace shows the auth-context scope; any difference is a violation, exit 4 (S05-AC-24). |
 | Planted injection note retrieved by a same-tenant query | Results stay in scope; the note's text is never printed (S05-AC-21). |
 | Live run with provider `openai` | Same rules and exit codes; the report names `openai` and the model ids; it never gates a CI check (CLAUDE.md). The fake notice is absent. |
+| Manifest without `shared_place` cases (an artifact set from before SPEC-01 Decision S01-Q14) | The planted fingerprint differs from the golden meta, so exit 3 (S05-AC-3); without that mismatch the `descriptive/shared_place` slice would be `measured: false`. |
+| `descriptive/shared_place` slice much lower than `descriptive/other` | Reported only; the gate reads class cells, which include the slice's rows (S05-AC-15, S05-AC-29). |
+| `descriptive` numbers differ from reports made before 2026-11-30 | Expected: the class gained 12 planted `shared_place` rows (6 per tenant, S05-Q14); earlier `descriptive` cells are not comparable with later ones. |
 | Gate fails in S6 | Fixes go to retrieval code; editing the golden file, the planted cases, the metric definitions or the gate rules trips S05-AC-3 or S05-AC-5 and needs user approval (P7). |
 
 ## Untrusted-input handling
@@ -403,11 +431,17 @@ Constitution and rule coverage:
 
 ## [NEEDS CLARIFICATION]
 
-None: every item was answered by the user; see Decisions.
+Items S05-Q1..S05-Q14 were answered by the user; see Decisions. Open since 2026-11-30:
+
+| # | Question | Proposed default | Affects |
+|---|---|---|---|
+| S05-Q15 | The golden file's meta row pins `planted_sha256` (currently `81ffcefe…02ad`, the fingerprint of the 66 planted rows). Adding the 12 `shared_place` rows (SPEC-01 Decision S01-Q14) necessarily changes the planted fingerprint, so with the golden file left byte-for-byte unmodified S05-AC-3 makes every `hcs eval` run exit 3. How should the freeze be brought in line? | Change only the meta row's `planted_sha256` to the fingerprint of the regenerated planted rows at seed 42, keep every query row (`H-…`) byte-identical, and re-pin the file's SHA-256 (S05-AC-5) in the same reviewed diff; this edit needs the user's explicit approval because CLAUDE.md freezes the file (P7). The fingerprint definition and the hand query rows stay unchanged. | S05-AC-3, S05-AC-5, Contracts "Hand-labelled golden file", Decision S05-Q14 |
+| S05-Q16 | The JSON report gains the `slices` member (S05-AC-29). Does `report_version` change? | It stays `"1"`: the change only adds a member, and no existing member changes meaning. | S05-AC-18, S05-AC-29, Contracts "JSON report" |
 
 ## Decisions
 
-The user accepted the proposed default for every item. IDs are kept so references stay valid.
+The user accepted the proposed default for S05-Q1..S05-Q13; S05-Q14 is a user-approved change
+(2026-11-30). IDs are kept so references stay valid.
 
 | ID | Decision |
 |---|---|
@@ -424,6 +458,7 @@ The user accepted the proposed default for every item. IDs are kept so reference
 | S05-Q11 | The query path exposes an applied-filter trace (scope, validated filter, relaxations) to in-process callers only, never in the HTTP response (S05-AC-9, S05-AC-24; SPEC-04 S04-AC-46). |
 | S05-Q12 | `embedding_model` in the report is the active embedder's declared identifier (the value stored on chunks, e.g. `hashing-v1@512`); `chat_model` is the identifier the active chat provider declares (openai: `HCS_CHAT_MODEL`; fake: its fixed label). S05-AC-26 refuses chunks whose `embedding_model` differs from it, consistent with the accepted embedding-model guard (S02-Q12, S03-Q3, option a) (S05-AC-18, S05-AC-26). |
 | S05-Q13 | UX extras (an evaluation page in the UI, per-query mode-comparison views beyond the JSON `rows`) are out of scope. |
+| S05-Q14 | 2026-11-30, user-approved (option 2). Evidence (SPEC-01 Decision S01-Q14): every planted descriptive case was unique on a place that no other keyed row names, so strict location cells held 1 to 5 contacts and the descriptive score was flattered (MRR 0.977); a model-free chunk lookup ranked 22/22 descriptive targets first only because of that construction. Decision: SPEC-01 adds the `descriptive` variant `shared_place` (6 planted cases per tenant, 12 rows in all) whose place is shared with partially matching distractors. The rows join class `descriptive`, so the class × mode cells and the gate are computed over them too; golden numbers for class `descriptive` will change because the class gains rows, which the user approved on 2026-11-30. The report adds the per-variant slice table `descriptive/shared_place` against `descriptive/other` for every mode (S05-AC-29). The gate rules (S05-AC-15), the metric definitions and `metrics_version`, the fingerprint definition and the hand-labelled golden file's query rows are unchanged; the meta row's `planted_sha256` is S05-Q15. Folded into S05-AC-29, Goals, Contracts (planted rows, JSON report, standard output) and edge cases. |
 | Cross-spec | Chunk visibility follows the source row owner only; linking never widens visibility. The S05-AC-22 and S05-AC-23 ownership checks use the source row's tenant and agent (Contracts "Synth ground truth"). |
 
 ## Traceability
@@ -458,6 +493,7 @@ The user accepted the proposed default for every item. IDs are kept so reference
 | S05-AC-26 | BLUEPRINT D14, A.6 (5); ADR-007, ADR-008; SPEC-03 wait | `test_s05_ac26_*` | hermetic, eval |
 | S05-AC-27 | P7 (no partial claims) | `test_s05_ac27_*` | hermetic |
 | S05-AC-28 | AC-9; BLUEPRINT D4; S05-Q5 | `test_s05_ac28_*` | hermetic |
+| S05-AC-29 | DESIGN §6 golden set by class; BLUEPRINT P05 (gate unchanged); constitution P7; SPEC-01 S01-AC-35, Decision S01-Q14; S05-Q14 | `test_s05_ac29_*` | hermetic, eval |
 
 Hermetic tests drive the harness with the fake providers and the in-memory search store fakes
 (BLUEPRINT A.9) or with recorded mode outputs; `eval`-marked tests run the full harness against
@@ -496,6 +532,7 @@ Docker Atlas after `hcs synth --seed 42`, `hcs seed contacts`, `hcs indexes appl
 | S05-AC-26 | `-k s05_ac26_` (fakes returning not-queryable, wrong dims, wrong `embedding_model`, missing contact: each exits 3 naming the fix command); with Docker stopped, `uv run hcs eval; echo $?` prints 3. |
 | S05-AC-27 | `-k s05_ac27_`: a store fake raising on one row records the error, still evaluates the other rows, and exits 3 with `gate.evaluated: false`. |
 | S05-AC-28 | `-k s05_ac28_`: a scripted parse delay over `HCS_PARSE_TIMEOUT_MS` in hybrid yields lexical results scored as returned and `degraded: 1` in the cell. |
+| S05-AC-29 | `-k s05_ac29_`: with recorded mode outputs over a fixture manifest holding `shared_place` and other descriptive cases plus a hand descriptive row, the report has one `slices` entry per slice × requested mode in the Contracts order; each slice value equals the mean of its rows' values and the two slices' `n` sum to the `descriptive` cell's `n`; the `descriptive` cell equals the mean over all its rows; the gate rules list contains no slice; changing only slice values leaves the gate verdict and exit code unchanged; a fixture without `shared_place` cases gives `measured: false` for that slice; stdout shows the slice table after the class table. Under `uv run pytest -m eval -k s05_ac29_`, both slices are present with `n` > 0 in every mode. |
 
 Selections above are `uv run pytest -q -k <pattern>` unless marked `-m eval`; `--collect-only`
 with the same pattern shows coverage. The trailing underscore in `s05_acN_` keeps `ac1_` from

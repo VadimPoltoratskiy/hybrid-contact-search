@@ -7,7 +7,7 @@ directly: every line goes through the injected ``echo``. Tokens never reach this
 """
 
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -16,6 +16,8 @@ from typing import Any
 from contact_search.domain.metrics import METRICS_VERSION, QUALITY_CLASSES, evaluate_gate, mean
 from contact_search.domain.models import AuthContext
 from contact_search.eval.golden import (
+    SLICE_CLASS,
+    SLICES,
     Defect,
     GoldenMeta,
     GoldenRow,
@@ -27,6 +29,7 @@ from contact_search.eval.golden import (
     load_hand,
     load_manifest,
     planted_fingerprint,
+    slice_labels,
     validate_rows,
 )
 from contact_search.eval.ground_truth import GroundTruth, GroundTruthMissing, load_ground_truth
@@ -45,6 +48,7 @@ from contact_search.eval.report import (
     GateOutcome,
     Problem,
     ReportHeader,
+    SliceCell,
     build_report,
     render_json,
     render_stdout,
@@ -234,6 +238,43 @@ def _row_entry(score: RowScore) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True)
+class _Aggregate:
+    n: int
+    recall_at_10: float | None
+    mrr: float | None
+    ndcg_at_10: float | None
+    degraded: int
+    errors: int
+    repeated_ids: int
+    measured: bool
+
+
+def _aggregate(mine: Sequence[RowScore], ranked: set[str], *, measurable: bool) -> _Aggregate:
+    """S05-AC-14 means over the ranked rows of ``mine``; one code path for cells and slices.
+
+    ``measurable`` is the caller's precondition (mode requested, run valid, class not short).
+    Degraded, error and repeated-id counts cover every row of ``mine``, ranked or not.
+    """
+    scored = [s for s in mine if s.query_id in ranked]
+    values = {
+        "recall_at_10": [s.recall_at_10 for s in scored if s.recall_at_10 is not None],
+        "mrr": [s.rr for s in scored if s.rr is not None],
+        "ndcg_at_10": [s.ndcg_at_10 for s in scored if s.ndcg_at_10 is not None],
+    }
+    measured = measurable and bool(scored) and all(len(v) == len(scored) for v in values.values())
+    return _Aggregate(
+        n=len(scored) if measured else 0,
+        recall_at_10=mean(values["recall_at_10"]) if measured else None,
+        mrr=mean(values["mrr"]) if measured else None,
+        ndcg_at_10=mean(values["ndcg_at_10"]) if measured else None,
+        degraded=sum(1 for s in mine if s.degraded),
+        errors=sum(1 for s in mine if s.error is not None),
+        repeated_ids=sum(s.repeated_ids for s in mine),
+        measured=measured,
+    )
+
+
 def _cells(
     rows: Sequence[GoldenRow],
     scores: Sequence[RowScore],
@@ -246,30 +287,70 @@ def _cells(
     cells: list[Cell] = []
     for cls in QUALITY_CLASSES:
         for mode in ALLOWED_MODES:
-            mine = [s for s in scores if s.cls == cls and s.mode == mode]
-            scored = [s for s in mine if s.query_id in ranked]
-            measured = mode in modes and valid and cls not in short_classes and bool(scored)
-            values = {
-                "recall_at_10": [s.recall_at_10 for s in scored if s.recall_at_10 is not None],
-                "mrr": [s.rr for s in scored if s.rr is not None],
-                "ndcg_at_10": [s.ndcg_at_10 for s in scored if s.ndcg_at_10 is not None],
-            }
-            measured = measured and all(len(v) == len(scored) for v in values.values())
+            agg = _aggregate(
+                [s for s in scores if s.cls == cls and s.mode == mode],
+                ranked,
+                measurable=mode in modes and valid and cls not in short_classes,
+            )
             cells.append(
                 Cell(
                     cls=cls,
                     mode=mode,
-                    n=len(scored) if measured else 0,
-                    recall_at_10=mean(values["recall_at_10"]) if measured else None,
-                    mrr=mean(values["mrr"]) if measured else None,
-                    ndcg_at_10=mean(values["ndcg_at_10"]) if measured else None,
-                    degraded=sum(1 for s in mine if s.degraded),
-                    errors=sum(1 for s in mine if s.error is not None),
-                    repeated_ids=sum(s.repeated_ids for s in mine),
-                    measured=measured,
+                    n=agg.n,
+                    recall_at_10=agg.recall_at_10,
+                    mrr=agg.mrr,
+                    ndcg_at_10=agg.ndcg_at_10,
+                    degraded=agg.degraded,
+                    errors=agg.errors,
+                    repeated_ids=agg.repeated_ids,
+                    measured=agg.measured,
                 )
             )
     return cells
+
+
+def _slices(
+    rows: Sequence[GoldenRow],
+    scores: Sequence[RowScore],
+    modes: Sequence[str],
+    labels: Mapping[str, str],
+    *,
+    valid: bool,
+    short_classes: set[str],
+) -> list[SliceCell]:
+    """The informational ``descriptive`` slices x modes (S05-AC-29), in the Contracts order.
+
+    Same aggregation and preconditions as the ``descriptive`` cell, over the slice's rows only,
+    so the slices' ``n``, degraded and error counts sum to the cell's. Never read by ``_gate``.
+    """
+    ranked = {r.query_id for r in rows if r.ranked}
+    out: list[SliceCell] = []
+    for label in SLICES:
+        for mode in ALLOWED_MODES:
+            agg = _aggregate(
+                [
+                    s
+                    for s in scores
+                    if s.cls == SLICE_CLASS and s.mode == mode and labels.get(s.query_id) == label
+                ],
+                ranked,
+                measurable=mode in modes and valid and SLICE_CLASS not in short_classes,
+            )
+            out.append(
+                SliceCell(
+                    slice=label,
+                    cls=SLICE_CLASS,
+                    mode=mode,
+                    n=agg.n,
+                    recall_at_10=agg.recall_at_10,
+                    mrr=agg.mrr,
+                    ndcg_at_10=agg.ndcg_at_10,
+                    degraded=agg.degraded,
+                    errors=agg.errors,
+                    measured=agg.measured,
+                )
+            )
+    return out
 
 
 def _gate(cells: Sequence[Cell], *, wanted: bool, invalid: bool, errors: bool) -> GateOutcome:
@@ -363,6 +444,14 @@ async def run_eval(
         valid=not invalid and not query_errors,
         short_classes={c.cls for c in short},
     )
+    slices = _slices(
+        rows,
+        scores,
+        opts.modes,
+        slice_labels(loaded.manifest or {}, rows),
+        valid=not invalid and not query_errors,
+        short_classes={c.cls for c in short},
+    )
     gate = _gate(cells, wanted=opts.gate, invalid=invalid, errors=bool(query_errors))
     code = resolve_exit(
         usage=False,
@@ -392,6 +481,7 @@ async def run_eval(
             header=header,
             modes=opts.modes,
             cells=cells,
+            slices=slices,
             rows=row_entries,
             new_lead_cases=sorted(new_leads, key=lambda c: (c["query_id"], _mode_order(c["mode"]))),
             gate=gate,
