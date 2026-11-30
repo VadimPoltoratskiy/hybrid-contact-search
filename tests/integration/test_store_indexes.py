@@ -415,8 +415,10 @@ async def test_s03_ac28_drop_database_then_immediate_apply_creates_both(env: Env
     await env.db.client.drop_database(env.name)
     await ensure_collections(env.db)
     # For up to ~0.2 s after dropDatabase, atlas-local 8.0.38 may still list the dropped index
-    # as READY and queryable under its old id (seen 2026-11-30); S03-Q12 keeps READY as is, so
-    # step past that window only. DOES_NOT_EXIST / DELETING / gone are left for apply.
+    # as READY and queryable under its old id (seen 2026-11-30). That ghost window is handled by
+    # S03-AC-29 (probe-confirmed READY) and covered by the S03-AC-29 tests below; this test steps
+    # past it only to isolate the pure S03-AC-28 stale path. DOES_NOT_EXIST / DELETING / gone
+    # are left for apply.
     seen: dict[str, list[str]] = {name: [] for name in old_ids}
     deadline = time.monotonic() + _DROP_WINDOW_S
     while True:
@@ -447,6 +449,195 @@ async def test_s03_ac28_drop_database_then_immediate_apply_creates_both(env: Env
     await _wait_both(env, base)
     for coll, name, _k in indexes.MANAGED_SEARCH_INDEXES:
         assert (await _listed(env.db, coll, name))["id"] != old_ids[name]
+
+
+# ---------------------------------------------------------------- S03-AC-29..S03-AC-32
+
+_REPEATS_GHOST = 6
+_REPEATS_OBSERVE = 8
+_REPEATS_WAIT = 3
+_REPEATS_PENDING = 3
+_OBSERVE_S = 1.5
+
+
+async def _ids(env: Env) -> dict[str, str]:
+    return {
+        name: str((await _listed(env.db, coll, name))["id"])
+        for coll, name, _k in indexes.MANAGED_SEARCH_INDEXES
+    }
+
+
+async def _probe_both(env: Env) -> dict[str, bool]:
+    out: dict[str, bool] = {}
+    for coll, name, kind in indexes.MANAGED_SEARCH_INDEXES:
+        listed = await _listed(env.db, coll, name)
+        out[name] = await indexes.probe_index_live(env.db[coll], name, kind, listed)
+    return out
+
+
+async def _live(env: Env, base: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Apply, wait until both are READY and probe-confirmed, return their ids."""
+    await _apply(env, base)
+    await _wait_both(env, base)
+    assert all((await _probe_both(env)).values())
+    return await _ids(env)
+
+
+async def _drop_db(env: Env) -> None:
+    await env.db.client.drop_database(env.name)
+    await ensure_collections(env.db)
+
+
+async def test_s03_ac29_drop_database_then_immediate_apply_repeated(env: Env) -> None:
+    base = _base()
+    explain_first: list[bool] = []
+    for _ in range(_REPEATS_GHOST):
+        old_ids = await _live(env, base)
+        await _drop_db(env)
+        env.recorder.clear()  # no wait: the ghost window is the E1 reproduction
+
+        result = await apply_indexes(env.db, base, dims=512, db_name=env.name)
+
+        assert result == [
+            ("contacts", "contacts_search", "created"),
+            ("contact_chunks", "contact_chunks_vec", "created"),
+        ]
+        names = env.recorder.names()
+        assert "updateSearchIndex" not in names
+        first_create = names.index("createSearchIndexes")
+        explain_first.append("explain" in names[:first_create])
+        await _wait_both(env, base)
+        new_ids = await _ids(env)
+        assert all(new_ids[name] != old_ids[name] for name in old_ids)
+        assert all((await _probe_both(env)).values())
+    print(f"S03-AC-29 explain before create per run: {explain_first}")  # timing log only
+
+
+async def test_s03_ac29_observed_ghost_is_not_confirmed(env: Env) -> None:
+    base = _base()
+    ghosts = 0
+    for _ in range(_REPEATS_OBSERVE):
+        old_ids = await _live(env, base)
+        await _drop_db(env)
+        deadline = time.monotonic() + _OBSERVE_S
+        while time.monotonic() < deadline:
+            for coll, name, kind in indexes.MANAGED_SEARCH_INDEXES:
+                docs = await (await env.db[coll].list_search_indexes(name)).to_list()
+                for doc in docs:
+                    if (
+                        doc.get("id") == old_ids[name]
+                        and doc.get("status") == "READY"
+                        and doc.get("queryable") is True
+                    ):
+                        ghosts += 1
+                        listed = dict(doc)
+                        assert not await indexes.probe_index_live(env.db[coll], name, kind, listed)
+            await asyncio.sleep(_DROP_POLL_S)
+        result = await apply_indexes(env.db, base, dims=512, db_name=env.name)
+        assert [r[2] for r in result] == ["created", "created"]
+    print(f"S03-AC-29 ghost READY observations (all unconfirmed): {ghosts}")  # intermittent
+
+
+async def test_s03_ac30_wait_after_recreate_confirms_probe(env: Env) -> None:
+    base = _base()
+    for _ in range(_REPEATS_WAIT):
+        await _live(env, base)
+        await _drop_db(env)
+        result = await apply_indexes(env.db, base, dims=512, db_name=env.name)
+        assert [r[2] for r in result] == ["created", "created"]
+        for coll, name, _kind in indexes.MANAGED_SEARCH_INDEXES:
+            desired = desired_definition(name, base[name], dims=512)
+            assert await wait_ready(env.db[coll], name, desired=desired, poll_s=0.25) >= 0
+        assert await _probe_both(env) == {"contacts_search": True, "contact_chunks_vec": True}
+        search = [
+            {"$search": {"index": "contacts_search", "exists": {"path": "tenant_id"}}},
+            {"$limit": 1},
+        ]
+        assert await (await env.db["contacts"].aggregate(search)).to_list() == []
+        vector = [
+            {
+                "$vectorSearch": {
+                    "index": "contact_chunks_vec",
+                    "path": "embedding",
+                    "queryVector": hashing_embed("bed", 512),
+                    "numCandidates": 10,
+                    "limit": 1,
+                }
+            }
+        ]
+        assert await (await env.db["contact_chunks"].aggregate(vector)).to_list() == []
+
+
+async def test_s03_ac31_probe_live_true_missing_false_read_only(
+    env: Env, atlas_db_name: Callable[[], str]
+) -> None:
+    base = _base()
+    await _apply(env, base)
+    await _wait_both(env, base)
+    listed = {
+        name: await _listed(env.db, coll, name) for coll, name, _k in indexes.MANAGED_SEARCH_INDEXES
+    }
+    env.recorder.clear()
+    for coll, name, kind in indexes.MANAGED_SEARCH_INDEXES:
+        start = time.monotonic()
+        assert await indexes.probe_index_live(env.db[coll], name, kind, listed[name]) is True
+        assert time.monotonic() - start < 1.0
+    names = env.recorder.names()
+    assert names == ["explain", "explain"]
+    assert not set(names) & (WRITE_COMMANDS | SEARCH_INDEX_COMMANDS)
+
+    fresh = env.db.client[atlas_db_name()]
+    await ensure_collections(fresh)
+    for coll, name, kind in indexes.MANAGED_SEARCH_INDEXES:
+        assert await indexes._list_index(fresh[coll], name) is None
+        desired = desired_definition(name, base[name], dims=512)
+        start = time.monotonic()
+        assert await indexes.probe_index_live(fresh[coll], name, kind, desired) is False
+        assert time.monotonic() - start < 1.0
+
+
+async def test_s03_ac32_drop_during_pending_then_apply_repeated(env: Env) -> None:
+    base = _base()
+    for run in range(_REPEATS_PENDING):
+        await _apply(env, base)  # both PENDING: no wait
+        old_ids = await _ids(env)
+        await _drop_db(env)
+        env.recorder.clear()
+
+        start = time.monotonic()
+        result = await apply_indexes(env.db, base, dims=512, db_name=env.name)
+        elapsed = time.monotonic() - start
+
+        assert result == [
+            ("contacts", "contacts_search", "created"),
+            ("contact_chunks", "contact_chunks_vec", "created"),
+        ]
+        assert elapsed < indexes.APPLY_WAIT_S
+        drops = {
+            coll: env.recorder.on(coll).count("dropSearchIndex")
+            for coll, _n, _k in indexes.MANAGED_SEARCH_INDEXES
+        }
+        assert all(count <= 1 for count in drops.values()), drops
+        await _wait_both(env, base)
+        new_ids = await _ids(env)
+        assert all(new_ids[name] != old_ids[name] for name in old_ids)
+        assert all((await _probe_both(env)).values())
+        print(f"S03-AC-32 run {run}: guarded drops {drops}, apply took {elapsed:.2f}s")
+
+
+async def test_s03_ac32_live_index_never_dropped(env: Env) -> None:
+    base = _base()
+    ids = await _live(env, base)
+    for _ in range(3):
+        env.recorder.clear()
+        start = time.monotonic()
+        result = await apply_indexes(env.db, base, dims=512, db_name=env.name)
+        assert time.monotonic() - start < 5.0  # no settle window
+        assert [r[2] for r in result] == ["unchanged", "unchanged"]
+        names = set(env.recorder.names())
+        assert not names & SEARCH_INDEX_COMMANDS
+        assert "explain" in names
+        assert await _ids(env) == ids
 
 
 # ---------------------------------------------------------------- S03-AC-9

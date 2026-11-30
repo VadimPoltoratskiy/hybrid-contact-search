@@ -2,7 +2,7 @@
 Status: approved
 Area: store
 Phases: P03
-Owns: S03-AC-1..S03-AC-28   Depends on: SPEC-01 (synthetic CRM contacts, gazetteer coordinates), SPEC-02 (chunk document content, `embedding_model` value, AC-10, AC-11, AC-12, caller of the dimension and embedding-model guards, S02-AC-29 refusal code), SPEC-04 (consumer of both indexes and of the `contact_chunks` place secondary indexes, S04-AC-71; AC-3, AC-5, AC-13; `search_log` record shape), P00 foundation (Atlas capability test, shared search-visibility wait, email/phone normalisation, geohash), ADR-001, ADR-002, ADR-007, ADR-008, ADR-012, ADR-015
+Owns: S03-AC-1..S03-AC-33   Depends on: SPEC-01 (synthetic CRM contacts, gazetteer coordinates), SPEC-02 (chunk document content, `embedding_model` value, AC-10, AC-11, AC-12, caller of the dimension and embedding-model guards, S02-AC-29 refusal code), SPEC-04 (consumer of both indexes and of the `contact_chunks` place secondary indexes, S04-AC-71; AC-3, AC-5, AC-13; `search_log` record shape), P00 foundation (Atlas capability test, shared search-visibility wait, email/phone normalisation, geohash), ADR-001, ADR-002, ADR-007, ADR-008, ADR-012, ADR-015
 
 ## Context
 
@@ -99,6 +99,7 @@ Binding principles for this area:
 | `HCS_MONGODB_URI`, `HCS_DB`, `HCS_EMBED_DIMS`, `HCS_EMBED_MODEL`, `HCS_MODEL_PROVIDER`, `HCS_DATA_DIR` | config (A.3) | trusted | Read in the composition root; the URI is never printed (it may carry credentials under the ADR-008 cloud fallback). |
 | Index definitions `contacts_search`, `contact_chunks_vec` | committed repository data (BLUEPRINT layout) | trusted | Applied as given, except `numDimensions`, which is set from `HCS_EMBED_DIMS`. |
 | Index metadata returned by the search-index listing (status, queryable, latest definition, message) | atlas-local / mongot | trusted | Used for idempotency, readiness and the dimension guard; a server message is printed only on failure. |
+| Liveness-probe explain output (presence of the mongot `lucene` index metadata) | atlas-local / mongot | trusted | Read only for presence of the metadata section; an error or a missing section counts as "not confirmed"; never printed except the index name and status in a failure message (S03-AC-31). |
 | Synthetic CRM contact rows (names, email, phone, coordinates, tenant, agents) | `hcs synth` output, SPEC-01 | untrusted | Typed and range-checked per field; email and phone normalised with the shared P00 normalisation; stored only as values at fixed paths; invalid rows rejected (S03-AC-16). |
 | Chunk documents written through the ingest store | SPEC-02 pipeline, derived from warehouse text and validated LLM output | untrusted | Written as whole replacement documents keyed only by `chunk_id`; no field value is used as a key, path or operator; shape checks in Edge cases. |
 | `doc_id`, `source`, `run_id`, `stage`, `reason`, hashes, watermark values | SPEC-02 pipeline | untrusted | Stored as values only; lookups use them as equality values on fixed fields. |
@@ -138,6 +139,11 @@ Binding principles for this area:
 | S03-AC-26 | When `hcs indexes apply` runs, the system shall ensure that `contact_chunks` carries the secondary indexes (`tenant_id`, `geohash6`), (`tenant_id`, `geohash5`), (`tenant_id`, `zip`) and (`tenant_id`, `city`), creating each one that is missing, also on a database whose collections and other indexes already exist, leaving unchanged every existing index with the same key pattern, and changing no document, search index, search-index status line or other secondary index; a second run shall create nothing. |
 | S03-AC-27 | When `contact_chunks` holds chunks of two tenants and a plain query filters on `tenant_id` equality together with `geohash6` or `geohash5` membership in a list of cells, or with `zip` or `city` equality, the system shall answer it from mongod with a winning plan that scans the matching S03-AC-26 index (no collection scan), and shall return exactly the fixture chunks of that tenant that satisfy the place condition, without waiting for search-index visibility. |
 | S03-AC-28 | If the search-index listing shows a managed search index with status `DOES_NOT_EXIST` or `DELETING` (a stale entry, for example right after its database or collection was dropped), then the system shall treat that index as absent: `hcs indexes apply` shall wait until the listing no longer shows it, within the 120-second index wait limit, then create it with the desired definition and report it `created` (a lost create race is still re-read as for a concurrent apply, never an "already exists" error); neither `hcs indexes apply` (S03-AC-6) nor the ingest dimension guard (S03-AC-11, S03-AC-12) shall compare the stale entry's `numDimensions` with `HCS_EMBED_DIMS` or refuse because of it; and if the entry is still listed after 120 seconds, `hcs indexes apply` shall exit non-zero naming the index and its last status. |
+| S03-AC-29 | When `hcs indexes apply` finds a managed search index listed with status `READY` and `queryable` true, the system shall run the liveness probe (S03-AC-31) on it before reporting it `unchanged` (S03-AC-4), updating it (S03-AC-5) or refusing on its `numDimensions` (S03-AC-6); if the probe does not confirm that the search engine serves the index (a ghost entry, for example within about a second of its database being dropped), then the system shall treat the entry as stale exactly as S03-AC-28 does: never report `unchanged` for it, never compare its `numDimensions`, wait until the listing no longer shows that index, then create it and report `created`. |
+| S03-AC-30 | While `hcs indexes apply --wait` or `hcs indexes wait` waits for a managed search index (S03-AC-7, S03-AC-10), the system shall report that index `queryable (READY)` and move on only after the listing shows it `READY` and `queryable` true and the liveness probe (S03-AC-31) confirms that the search engine serves it; if the probe has not confirmed it within the 120-second wait limit, then the system shall exit non-zero as in S03-AC-8, naming the index, its last listed status and that the search engine does not serve it. |
+| S03-AC-31 | The system shall confirm that a listed managed search index is live only by a read-only liveness probe: an explain (query-planner verbosity, no documents returned) of a one-result query on that index, `$search` for `contacts_search` and `$vectorSearch` with a query vector of the listed definition's `numDimensions` for `contact_chunks_vec`, which confirms the index only when the explain reports the search engine's index metadata (`lucene` metadata from mongot); a probe error, a missing explain section or missing `lucene` metadata shall count as "not confirmed", never as live; the probe shall write nothing, run at most once per managed index per listing read, and add no fixed sleep or settle window to a run in which every index is live. |
+| S03-AC-32 | If a managed search index stays listed with status `DOES_NOT_EXIST` or `DELETING` under the same id for longer than the stuck-entry threshold (Contracts "Stale and ghost search-index entries") while `hcs indexes apply` waits for it to leave the listing (S03-AC-28), then the system shall re-read the listing immediately before dropping, drop that index by name only when the re-read still shows the same id with status `DOES_NOT_EXIST` or `DELETING`, treat an "index not found" answer to the drop (code 27) as already gone, wait until the listing no longer shows the name, then create the index and report `created`; it shall never drop an entry whose re-read shows another id or any other status (`PENDING`, `BUILDING`, `READY`, `STALE`, `FAILED`), and never drop an index that is not one of the two managed search indexes. |
+| S03-AC-33 | If, within the 120-second index wait limit counted from the first stale or ghost observation of a managed search index, `hcs indexes apply` has not seen that index leave the listing and issued its create (S03-AC-28, S03-AC-29, S03-AC-32), then the system shall stop waiting and exit non-zero with a message naming the index, its last listed status and whether a guarded drop was issued, and shall not report `created` or `unchanged` for that index. |
 
 ## Diagrams
 
@@ -151,10 +157,18 @@ flowchart TD
   R -- yes --> C[create missing collections and secondary indexes]
   C --> L{index exists?}
   L -- no --> CR[create with desired definition] --> P1[print created]
-  L -- "listed DOES_NOT_EXIST or DELETING (S03-AC-28)" --> G{gone from listing within 120 s?}
+  L -- "listed DOES_NOT_EXIST or DELETING (S03-AC-28)" --> G{gone from listing within the stuck-entry threshold?}
   G -- yes --> CR
-  G -- no --> F4[exit non-zero: index, last status]
-  L -- yes --> D{vector numDimensions differs from HCS_EMBED_DIMS?}
+  G -- no --> RL{"re-read: same id, still DOES_NOT_EXIST or DELETING? (S03-AC-32)"}
+  RL -- yes --> DROP["drop by name (code 27 = already gone)"] --> GG{gone within the 120 s limit?}
+  RL -- "gone" --> CR
+  RL -- "other id or other status" --> L
+  GG -- yes --> CR
+  GG -- no --> F4[exit non-zero: index, last status, drop issued]
+  L -- "listed READY and queryable" --> PR{"liveness probe confirms? (S03-AC-29, S03-AC-31)"}
+  PR -- "no (ghost)" --> G
+  PR -- yes --> D
+  L -- "listed PENDING, BUILDING, STALE or FAILED" --> D{vector numDimensions differs from HCS_EMBED_DIMS?}
   D -- yes --> F2[leave index, exit non-zero: dimension mismatch]
   D -- no --> E{desired definition already held?}
   E -- yes --> P2[print unchanged]
@@ -165,7 +179,7 @@ flowchart TD
   P2 --> W
   P3 --> W
   W -- no --> OK([exit 0])
-  W -- yes --> Q{queryable and READY within 120 s?}
+  W -- yes --> Q{"queryable, READY and probe-confirmed within 120 s? (S03-AC-30)"}
   Q -- yes --> OK
   Q -- "FAILED or timeout" --> F3[exit non-zero: index, status, message]
 ```
@@ -186,6 +200,22 @@ stateDiagram-v2
   READY --> DELETING: dropped (index or database)
   DELETING --> DOES_NOT_EXIST
   DOES_NOT_EXIST --> [*]: listing clears; apply then creates (S03-AC-28)
+  DOES_NOT_EXIST --> [*]: stuck past the threshold; guarded drop clears it (S03-AC-32)
+```
+
+Ghost entry after a database drop (S03-AC-29): the listing first shows the dropped index
+`READY` and `queryable` under its old id, but the probe finds no `lucene` metadata; it then
+turns `DOES_NOT_EXIST` and leaves the listing (ADR-008 "Amendment (2026-11-30)"):
+
+```mermaid
+stateDiagram-v2
+  [*] --> GhostReady: database dropped, collections recreated
+  GhostReady --> DOES_NOT_EXIST: within about 0.6 s
+  DOES_NOT_EXIST --> [*]: listing clears
+  note right of GhostReady
+    READY, queryable true, old id, same definition;
+    probe: no lucene metadata, so treated as stale
+  end note
 ```
 
 Expand order and where the guard and the visibility wait sit (BLUEPRINT "Verification"):
@@ -446,6 +476,38 @@ shape and writes are SPEC-04's (B7, D12).
 | `dead_letter` | (`run_id`, `stage`, `doc_id`) unique where `doc_id` is non-null; `run_id` | idempotent DLQ writes; per-run counts |
 | `search_log` | `search_id` unique | SPEC-04 lookups |
 
+### Stale and ghost search-index entries (S03-AC-28..S03-AC-33)
+
+Observed on atlas-local 8.0.38 (mongot 1.80.0); measurements in ADR-008
+"Amendment (2026-11-30)".
+
+- **Stale entry**: listed with status `DOES_NOT_EXIST` or `DELETING`. Absent for apply and the
+  dimension guard (S03-AC-28).
+- **Ghost entry**: listed `READY` and `queryable` true, but the liveness probe does not confirm
+  it. The listing offers no field that tells a ghost from a live index (same keys `id`,
+  `latestVersion`, `name`, `queryable`, `status`, `type`; same `latestDefinition`; no message,
+  no collection identity), and queries against a ghost return an empty result with no error,
+  exactly like a live index on an empty collection. Treated as stale (S03-AC-29).
+- **Stuck entry**: a stale entry that keeps the same id past the stuck-entry threshold (seen
+  when the database is dropped while a just-created `vectorSearch` index is still `PENDING`;
+  it stayed listed for more than 5 minutes). A create under that name is then a silent no-op,
+  so apply clears it with the guarded drop (S03-AC-32).
+- **Liveness probe** (S03-AC-31): explain with query-planner verbosity, one result,
+  read-only. `contacts_search`: a `$search` on the index. `contact_chunks_vec`: a
+  `$vectorSearch` whose query vector length equals the listed definition's `numDimensions`.
+  Confirmed only when the explain carries the mongot `lucene` index metadata. Cost: one call per
+  managed index per listing read (8 to 21 ms each in the spike).
+- **Limits**: stuck-entry threshold 10 s (proposed default, [NEEDS CLARIFICATION] 1); the
+  120-second index wait limit bounds the whole stale, ghost and stuck path per index, from the
+  first observation to the create (S03-AC-33); the wait for READY after the create keeps its own
+  120-second limit (S03-AC-8). No new setting and no CLI flag (Decisions S03-Q8).
+- Failure messages (wording free, named values required):
+
+```text
+error: contact_chunks_vec still listed after 120s (last status DOES_NOT_EXIST, guarded drop issued); stale search-index entry not cleared
+error: contacts_search not queryable after 120s (last status READY): listed READY but not served by the search engine
+```
+
 ### Ingest store and contact directory (consumed by SPEC-02)
 
 Described as behaviour; exact signatures are fixed in the P00 ports and aligned with SPEC-02.
@@ -493,7 +555,15 @@ DESIGN 7.5 migration.
 | Empty `contact_chunks` (first ingest) | Embedding-model guard passes; only the dimension guard applies. |
 | Ingest started before `hcs indexes apply` | Refuse with exit 2 and a message to run `hcs indexes apply --wait`; nothing written (SPEC-02 S02-AC-29). |
 | Unmanaged search index present on `contacts` or `contact_chunks` | Left untouched and not reported (S03-AC-5). |
-| `hcs indexes apply` right after the database was dropped and recreated, while the listing still shows both indexes with status `DOES_NOT_EXIST` (or `DELETING`), `queryable` false and the old ids | Each stale entry is treated as absent: apply waits until the listing no longer shows it, then creates the index and prints `created`; never `unchanged` for a stale entry; no dimension refusal from the stale vector entry, even if its `numDimensions` differs from `HCS_EMBED_DIMS`; with `--wait`, waits for READY as in S03-AC-7. If the entry is still listed after 120 s, non-zero exit naming the index and last status (S03-AC-28, Decisions S03-Q12). `PENDING`, `BUILDING`, `READY`, `STALE` and `FAILED` entries keep the existing behaviour. |
+| `hcs indexes apply` right after the database was dropped and recreated, while the listing still shows both indexes with status `DOES_NOT_EXIST` (or `DELETING`), `queryable` false and the old ids | Each stale entry is treated as absent: apply waits until the listing no longer shows it, then creates the index and prints `created`; never `unchanged` for a stale entry; no dimension refusal from the stale vector entry, even if its `numDimensions` differs from `HCS_EMBED_DIMS`; with `--wait`, waits for READY as in S03-AC-7. An entry stuck past the stuck-entry threshold is cleared by the guarded drop (S03-AC-32). If the entry is still listed after 120 s, non-zero exit naming the index and last status (S03-AC-28, Decisions S03-Q12). `PENDING`, `BUILDING`, `READY`, `STALE` and `FAILED` entries keep the existing behaviour. |
+| `hcs indexes apply` right after a database drop, while the listing shows both indexes `READY` and `queryable` true under their old ids (ghost entries, intermittent, gone within about 0.6 s) | The probe finds no `lucene` metadata, so each entry is treated as stale: never `unchanged`, no dimension refusal, wait until gone, then `created`; with `--wait`, READY only once the probe confirms the new index (S03-AC-29..S03-AC-31). |
+| A live `READY` index on an empty collection | The probe confirms it (`lucene` metadata present, zero documents); apply reports `unchanged` as before; queries return nothing, which is not a ghost signal (S03-AC-31). |
+| Probe raises an error or the explain lacks `lucene` metadata for an index that stays `READY` under the same id | Counted as not confirmed: apply keeps waiting for the entry to leave the listing and exits non-zero after 120 s naming the index and last status `READY` (S03-AC-29, S03-AC-33); a `READY` entry is never dropped (S03-AC-32). |
+| `hcs indexes wait` or `apply --wait` sees `READY` and `queryable` on a ghost | Not reported `queryable (READY)`; the entry then turns `DOES_NOT_EXIST` or leaves the listing, and the wait exits non-zero within 120 s naming the index and last status (S03-AC-30, S03-AC-8); a re-run of `hcs indexes apply` recreates it. |
+| Database dropped while a just-created `contact_chunks_vec` is still `PENDING`; the listing then shows `DOES_NOT_EXIST` indefinitely and a create is a silent no-op | After the stuck-entry threshold, apply re-reads, drops the same-id stale entry by name, waits until gone (about 0.02 s in the spike), creates and reports `created`; total within 120 s (S03-AC-32, S03-AC-33). |
+| Guard re-read just before the drop shows another id or a non-stale status (for example a concurrent apply already recreated the index) | No drop; apply re-evaluates the new entry as usual (probe, `unchanged` or `updated`) (S03-AC-32). |
+| Guarded drop answers "index not found" (code 27) | Treated as already gone; apply continues to the create (S03-AC-32). |
+| Stuck entry still listed after the guarded drop, until 120 s | Non-zero exit naming the index, last status and that a drop was issued; no `created` line (S03-AC-33). |
 | `hcs ingest` while `contact_chunks_vec` is listed only as `DOES_NOT_EXIST` or `DELETING` | Treated as a missing index: exit 2 with the `hcs indexes apply --wait` hint (SPEC-02 S02-AC-29), never a dimension refusal; nothing written (S03-AC-28). |
 | Two `hcs indexes apply` runs at once | The loser of a create race re-reads the index and reports `unchanged` or `updated`, never an error for "already exists". |
 | mongot not up yet after `docker compose up -d --wait` | Retry with backoff for up to 30 s, then a non-zero exit naming the remedy (S03-AC-9). |
@@ -530,7 +600,7 @@ DESIGN 7.5 migration.
 | Chunk documents from ingestion | none here (SPEC-02 caps and validates) | `chunk_id` present; `event_date` a date; `agent_ids` non-empty; embedding length equals index dimensions | used as a filter other than equality on `chunk_id` and `doc_id`; any key copied into a query | S03-AC-17, S03-AC-18, S03-AC-19 |
 | `doc_id`, `source`, `run_id`, hashes, watermarks, DLQ `reason` | stored as given | equality lookups on fixed fields only | interpreted as a key or operator; a DLQ record carrying source text | S03-AC-20, Contracts `dead_letter` |
 | Tenant of a contact-directory lookup | none | must be a string | omitted from a lookup; widened to several tenants | S03-AC-21 |
-| Search-index metadata from the server | none | status and `numDimensions` read from known fields; a missing field counts as "not ready" or "mismatch" | trusted over the committed definition when deciding `unchanged`; a `DOES_NOT_EXIST` or `DELETING` entry taken as an existing index | S03-AC-4, S03-AC-6, S03-AC-8, S03-AC-12, S03-AC-28 |
+| Search-index metadata from the server | none | status and `numDimensions` read from known fields; a missing field counts as "not ready" or "mismatch" | trusted over the committed definition when deciding `unchanged`; a `DOES_NOT_EXIST` or `DELETING` entry taken as an existing index; a `READY` entry trusted as live without the liveness probe; an entry dropped without a same-id stale re-read just before the drop | S03-AC-4, S03-AC-6, S03-AC-8, S03-AC-12, S03-AC-28..S03-AC-32 |
 | `embedding_model` on stored chunks | none | equality comparison with the configured identifier only; a chunk without `embedding_model` counts as "differs" | used as a key, path or operator; a stored value accepted as the configured model | S03-AC-25 |
 
 No query text, request body or LLM output enters this area. SEC-P2 (scope from the auth
@@ -540,7 +610,13 @@ S03-AC-23). SEC-P3, SEC-UI and D6 do not apply here: no LLM call, no UI, no expl
 
 ## [NEEDS CLARIFICATION]
 
-None: every item was answered by the user and is recorded under Decisions.
+Earlier items were answered by the user and are recorded under Decisions. Open since the
+2026-11-30 amendment (S03-Q13):
+
+| # | Question | Proposed default | Affects |
+|---|---|---|---|
+| 1 | How long may a `DOES_NOT_EXIST` or `DELETING` entry stay listed under the same id before apply treats it as stuck and issues the guarded drop? The approved fix says "a short bounded wait" without a number. | 10 s: normal stale entries left the listing within about 1.5 s in every spike run (ghost `DOES_NOT_EXIST` phase about 0.5 to 0.7 s), so 10 s is more than 6 times the longest normal clear-out and still leaves over 100 s of the 120-second limit for the drop, the wait until gone and the create. A fixed value, not a setting (S03-Q8). | S03-AC-32, S03-AC-33, Contracts "Stale and ghost search-index entries" |
+| 2 | Should the ingest dimension guard (S03-AC-11, S03-AC-12) also run the liveness probe on a `READY` `contact_chunks_vec` entry? A ghost can only be listed within about 0.6 s of a database drop, and ingest is preceded by `hcs indexes apply --wait`, which now never succeeds on a ghost (S03-AC-30). | No: out of scope for this amendment; the guard keeps S03-AC-28 behaviour. | S03-AC-11, S03-AC-12 |
 
 ## Decisions
 
@@ -560,6 +636,7 @@ IDs are kept so references from this and other specs stay valid.
 | S03-Q10 | Amended 2026-11-29, after the P00 gate (approved by the user). atlas-local 8.0.38 (mongot 1.80.0) rejects `updateSearchIndex` on a `vectorSearch` index with code 2 `BadValue` (`"mappings" is required`), and adding `type` gives code 40415. A drop and recreate under the same name reaches `READY` in under a second (`tests/integration/test_atlas_capabilities.py`). S03-AC-5 therefore reads "definition change applied idempotently (vector: drop and recreate)". A `contact_chunks_vec` definition change is dropped, polled until it is gone from `list_search_indexes`, recreated, and waited on until queryable. `contacts_search` keeps the in-place update. The brief window in which the vector index cannot be queried is accepted for this project; production Atlas supports in-place update. A `numDimensions` change is still refused (S03-AC-6) and never recreated (ADR-008 "Decision update (2026-11-29)"). |
 | S03-Q11 | 2026-11-30, user-approved (SPEC-04 Decision S04-Q29, change B; ADR-015). SPEC-04's degraded branch gains a model-free chunk lookup that reads `contact_chunks` by tenant and place with a plain query, not through `contact_chunks_vec`. Four secondary indexes serve it: (`tenant_id`, `geohash6`), (`tenant_id`, `geohash5`), (`tenant_id`, `zip`), (`tenant_id`, `city`), created idempotently by `hcs indexes apply` with the other secondary indexes, also on an existing database. Cost: four more index entries per chunk write and the index storage; no search-index definition changes, so `contacts_search` and the lexical baseline are untouched (S03-AC-24). Folded into S03-AC-26, S03-AC-27, Contracts "Secondary (non-search) indexes" and edge cases. |
 | S03-Q12 | 2026-11-30, bug fix P03c (requested by the user: "fix hcs indexes apply"). Reproduced on a scratch database: after both search indexes were created and READY, the database was dropped, the collections recreated, and `hcs indexes apply` run at once. The search-index listing still returned both indexes with status `DOES_NOT_EXIST`, `queryable` false and their old ids; apply took them as existing, found the definitions equal, reported `unchanged` and created nothing; the wait then saw the entries vanish and failed with `contacts_search not queryable (last status MISSING)`. Decision: a listed managed search index with status `DOES_NOT_EXIST` or `DELETING` is absent for apply and for the dimension guard. Apply waits, bounded like the S03-Q10 "wait until gone" step (120 s), until the listing no longer shows it, then creates it; the create-race path still holds; the guard never compares a stale entry's `numDimensions`. The wait for queryable and READY (S03-AC-7, S03-AC-8, S03-AC-10) keeps its semantics. `PENDING`, `BUILDING`, `READY`, `STALE` and `FAILED` are unchanged. New criterion S03-AC-28. |
+| S03-Q13 | 2026-11-30, user-approved fix ("fix both Atlas edge cases"), after S03-Q12 (commit 4d3bff3) and a spike on atlas-local 8.0.38 (mongot 1.80.0); measurements in ADR-008 "Amendment (2026-11-30)". **E1 ghost READY**: in some database-drop runs the listing first shows the dropped index `READY` and `queryable` under its old id (from about 0.08 to 0.10 s after the collections are recreated until 0.115 to 0.604 s), then `DOES_NOT_EXIST`, then nothing; an apply reading inside that window reported `unchanged`, the wait succeeded on the ghost, and no index was left. No listing field, id timestamp, collection identity or query result tells a ghost from a live index (the oplog comparison of the id timestamp with the collection's create entry was not deterministic). The explain `lucene` metadata did, with 0 mismatches across about 60 live and about 160 ghost or stale samples. Decision: apply and the wait confirm every `READY` and `queryable` entry with that read-only probe; an unconfirmed entry is stale (S03-AC-28 path) and is recreated (S03-AC-29..S03-AC-31). A settle re-read (several polls over at least 5 times the longest observed ghost, about 3 s) was considered and rejected, because the probe is deterministic and adds no wait to a normal run. **E2 stuck**: when the database is dropped while a just-created `vectorSearch` index is still `PENDING`, a `DOES_NOT_EXIST` entry can stay listed for more than 5 minutes and a create under that name is a silent no-op; a drop by name clears it in 0.013 to 0.023 s (5 of 5), a second drop raises code 27 `IndexNotFound`, and a create afterwards reaches `READY` in 0 to 0.27 s. An unguarded drop on a live `READY` index removes it at once, so the drop is guarded by a same-id stale re-read just before it. Decision: after the stuck-entry threshold, a guarded drop, code 27 treated as gone, wait until gone, then create, all within the 120-second index wait limit with a clear error otherwise (S03-AC-32, S03-AC-33). The stuck-entry threshold value is open ([NEEDS CLARIFICATION] 1, default 10 s). New criteria S03-AC-29..S03-AC-33. |
 
 ## Traceability
 
@@ -593,6 +670,11 @@ IDs are kept so references from this and other specs stay valid.
 | S03-AC-26 | ADR-015; SPEC-04 S04-AC-71, S04-AC-72; constitution P4, P5; BLUEPRINT P03 "Idempotent index apply"; Decisions S03-Q11 | `test_s03_ac26_*` | integration |
 | S03-AC-27 | ADR-015; SPEC-04 S04-AC-71, S04-AC-78; constitution P2; BLUEPRINT A.6.5 (mongot lag applies to search indexes only); Decisions S03-Q11 | `test_s03_ac27_*` | integration |
 | S03-AC-28 | BLUEPRINT P03 "Idempotent index apply", D14; constitution P4; reproduction 2026-11-30 on a scratch database (Decisions S03-Q12); Decisions S03-Q10 (wait until gone) | `test_s03_ac28_*` | integration |
+| S03-AC-29 | constitution P4, P5; BLUEPRINT P03 "Idempotent index apply", D14; ADR-008 "Amendment (2026-11-30)" (E1 ghost READY); Decisions S03-Q13 | `test_s03_ac29_*` | integration |
+| S03-AC-30 | BLUEPRINT A.6.2, P03 "wait until queryable"; ADR-008 "Amendment (2026-11-30)" (ghost passes the listing-only wait); Decisions S03-Q13 | `test_s03_ac30_*` | integration |
+| S03-AC-31 | ADR-008 "Amendment (2026-11-30)" (probe: 0 mismatches, about 60 live and 160 ghost or stale samples, 8 to 21 ms); constitution P5; Decisions S03-Q13 | `test_s03_ac31_*` | integration |
+| S03-AC-32 | ADR-008 "Amendment (2026-11-30)" (E2 stuck entry, drop clears it, code 27 on a second drop, unguarded drop removes a live index); ADR-008 "Decision update (2026-11-29)" (drop, wait until gone, create); constitution P4; Decisions S03-Q13 | `test_s03_ac32_*` | integration |
+| S03-AC-33 | `mongodb-atlas-search` skill section 4 (120 s limit); Decisions S03-Q8 (fixed limits), S03-Q12, S03-Q13 | `test_s03_ac33_*` | integration |
 
 ## Verification
 
@@ -629,3 +711,8 @@ All recipes assume `docker compose up -d --wait`. Coverage check for any criteri
 | S03-AC-26 | `uv run pytest -m integration -q -k s03_ac26`: on a test database created with the previous secondary-index set, apply adds exactly the four `contact_chunks` place indexes, prints the same search-index status lines, and leaves document counts and `contacts_search` unchanged; a second apply lists the same index set; with a pre-existing (`tenant_id`, `geohash6`) index under another name, apply succeeds and adds no duplicate. Manually: `uv run hcs indexes apply` then list the `contact_chunks` indexes. |
 | S03-AC-27 | `uv run pytest -m integration -q -k s03_ac27`: fixture chunks of two tenants; for each of `geohash6` in 9 cells, `geohash5` in 9 cells, `zip` and `city`, the query plan's winning stage scans the matching place index (no `COLLSCAN`) and the result is exactly the expected tenant's chunks at that place; a chunk inserted just before the query is returned without a visibility wait. |
 | S03-AC-28 | `uv run pytest -m integration -q -k s03_ac28`: on an isolated test database, apply with `--wait` until both indexes are READY, drop the database, recreate the collections and apply again at once: both lines read `created` (never `unchanged`), the wait reaches READY for both, and the listed index ids differ from the old ones. A listing stub that reports `DOES_NOT_EXIST` and `DELETING` entries (the vector one with other `numDimensions`) shows: apply waits until the entry is gone and then creates; no dimension refusal from apply or the ingest guard (ingest refuses with exit 2 and the `hcs indexes apply --wait` hint); an entry still listed after the limit exits non-zero naming the index and last status; a create that reports "already exists" is re-read; `PENDING`, `BUILDING`, `READY`, `STALE` and `FAILED` entries behave as before. Manually: `uv run hcs indexes apply --wait`, drop `HCS_DB`, run it again at once: exit 0 with `created` twice. |
+| S03-AC-29 | `uv run pytest -m integration -q -k s03_ac29`: on an isolated test database with both indexes READY, a probe stub that reports no `lucene` metadata for the listed READY entries, followed by a listing that turns them `DOES_NOT_EXIST` and then drops them, makes apply print `created` for both (never `unchanged`), with no dimension refusal even when the ghost vector entry has other `numDimensions`. A real loop of at least 20 runs of apply `--wait`, drop the database, recreate the collections, apply `--wait` at once, ends every run with both indexes READY, probe-confirmed and with ids that differ from the pre-drop ids. A second apply on live indexes still prints `unchanged` twice (S03-AC-4 unaffected). |
+| S03-AC-30 | `uv run pytest -m integration -q -k s03_ac30`: with a listing stub showing `READY` and `queryable` true and a probe stub showing no `lucene` metadata, the wait does not print `queryable (READY)` and exits non-zero naming the index, last status and "not served"; with the real server after a normal create, the wait prints `queryable (READY)` once the probe confirms. |
+| S03-AC-31 | `uv run pytest -m integration -q -k s03_ac31`: against live indexes on an empty and on a filled collection, the probe confirms both indexes; against a dropped index (listing empty) and a stubbed explain error, it reports "not confirmed"; collection counts are unchanged after probing; a probe spy records at most one call per managed index per listing read, and an apply on live indexes adds no sleep (elapsed time within the S03-AC-4 run plus the probe calls). |
+| S03-AC-32 | `uv run pytest -m integration -q -k s03_ac32`: on an isolated test database, create both indexes and drop the database at once while `contact_chunks_vec` is `PENDING`, recreate the collections, run apply: after the stuck-entry threshold it prints `created` for each stuck index, and `--wait` reaches READY. With stubs: a re-read that shows another id, or `READY`, `PENDING`, `BUILDING`, `STALE` or `FAILED`, issues no drop (a drop spy records none); a drop that answers code 27 continues to the create; an unmanaged search index is never dropped. |
+| S03-AC-33 | `uv run pytest -m integration -q -k s03_ac33`: with a listing stub that keeps a `DOES_NOT_EXIST` entry under the same id after the guarded drop, and with a probe stub that never confirms a `READY` entry that stays listed, apply exits non-zero within the 120-second limit plus one poll, naming the index, last status and whether a drop was issued, and prints neither `created` nor `unchanged` for it. |

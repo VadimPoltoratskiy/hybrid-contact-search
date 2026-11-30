@@ -12,14 +12,25 @@ fixed here (``MANAGED_SEARCH_INDEXES``).
   status ``DOES_NOT_EXIST`` or ``DELETING`` (stale, e.g. right after ``dropDatabase``) counts as
   absent: apply waits until it leaves the listing, then creates it, and its ``numDimensions``
   is never compared (S03-AC-28).
+- A ``READY`` and ``queryable`` listing is trusted only after the read-only explain liveness
+  probe (``probe_index_live``: mongot ``lucene`` metadata) confirms it, at most one probe per
+  listing read and no settle window (S03-AC-31). An unconfirmed (ghost) entry takes the stale
+  path: never ``unchanged``, never updated, never dimension-checked (S03-AC-29).
+- A stale entry that keeps the same id for ``STUCK_ENTRY_S`` is dropped by name, only when a
+  re-read just before the drop still shows that id with a stale status; code 27 counts as gone
+  (S03-AC-32). The whole stale, ghost and stuck path of one index is bounded by
+  ``APPLY_WAIT_S`` from its first stale or ghost observation, and the error names the index,
+  its last status and whether a guarded drop was issued (S03-AC-33).
 - ``ensure_collections`` adds the four ``contact_chunks`` place indexes (``tenant_geohash6``,
   ``tenant_geohash5``, ``tenant_zip``, ``tenant_city``) that serve the degraded place chunk
   query; a plain index whose key pattern already exists under any name is left alone
   (S03-AC-26, S03-AC-27, ADR-015).
 - ``probe_search_service`` is read-only; ``wait_for_search_service`` retries it only on network
   errors and ``RETRYABLE_STARTUP_CODES``. Index conflicts are real errors and never retried.
-- ``wait_ready`` waits until an index is ``READY`` and queryable (with the desired definition);
-  ``wait_searchable`` waits until mongot returns every tenant's documents.
+- ``wait_ready`` waits until an index is ``READY`` and queryable (with the desired definition)
+  and the liveness probe confirms it; an unconfirmed ``READY`` times out as "not served by the
+  search engine" (S03-AC-30). ``wait_searchable`` waits until mongot returns every tenant's
+  documents.
 """
 
 import asyncio
@@ -58,6 +69,8 @@ Clock = Callable[[], float]
 
 # Fixed values (S03-Q8): module constants, not settings. Bootstrap reads them at call time.
 APPLY_WAIT_S: Final = 120
+# A stale entry listed under the same id for this long is stuck (S03-AC-32, S03-Q13).
+STUCK_ENTRY_S: Final = 10.0
 SEARCHABLE_WAIT_S: Final = 30
 STARTUP_RETRY_S: Final = 30
 VECTOR_CANDIDATE_CEILING: Final = 10000
@@ -141,8 +154,14 @@ _PROBE_POLL_S: Final = 0.25
 # PENDING, BUILDING, READY, STALE, FAILED and a missing status keep today's behaviour.
 _STALE_STATUSES: Final = frozenset({"DOES_NOT_EXIST", "DELETING"})
 _GONE_AFTER_DROP: Final = "still listed after drop"
-_GONE_STALE: Final = "stale entry still listed"
+_STILL_LISTED: Final = "stale search-index entry still listed"
 _CREATE_RACE: Final = "create reported an existing index"
+_INDEX_NOT_FOUND: Final = 27
+_NOT_SERVED: Final = "listed READY but not served by the search engine"
+_DROP_ISSUED: Final = "guarded drop issued"
+_NO_DROP: Final = "no guarded drop issued"
+_MANAGED_NAMES: Final = frozenset(name for _c, name, _k in MANAGED_SEARCH_INDEXES)
+EntryState = Literal["absent", "stale", "ghost", "live"]
 
 
 # ---------------------------------------------------------------- exceptions
@@ -369,6 +388,101 @@ async def read_vector_dims(db: Database) -> int | None:
     return vector_dims(doc.get("latestDefinition"))
 
 
+# ---------------------------------------------------------------- liveness probe
+
+
+def _has_lucene_metadata(reply: object) -> bool:
+    """``True`` only when some explain stage carries ``explain.metadata.lucene``. Never raises."""
+    if not isinstance(reply, Mapping):
+        return False
+    stages = reply.get("stages")
+    if not isinstance(stages, list):
+        return False
+    for stage in stages:
+        if not isinstance(stage, Mapping) or len(stage) != 1:
+            continue
+        body = next(iter(stage.values()))
+        if not isinstance(body, Mapping):
+            continue
+        explain = body.get("explain")
+        if not isinstance(explain, Mapping):
+            continue
+        metadata = explain.get("metadata")
+        if isinstance(metadata, Mapping) and "lucene" in metadata:
+            return True
+    return False
+
+
+async def probe_index_live(
+    coll: Collection, name: str, kind: SearchKind, listed: Mapping[str, Any]
+) -> bool:
+    """Read-only liveness probe: does mongot actually serve ``name`` (S03-AC-31)?
+
+    Sends one ``explain`` (``queryPlanner``) of a one-document ``$search`` / ``$vectorSearch``
+    aggregate; it returns no documents and writes nothing. Confirmed only when the reply carries
+    mongot ``lucene`` metadata. The vector probe uses the **listed** ``numDimensions`` (never the
+    configured dims), so a live index with other dims is confirmed and then refused by D14.
+    ``OperationFailure`` means not confirmed; network errors propagate. The explain output is
+    never logged or copied anywhere.
+    """
+    pipeline: list[Doc]
+    if kind == "search":
+        pipeline = [
+            {"$search": {"index": name, "exists": {"path": "tenant_id"}}},
+            {"$limit": 1},
+        ]
+    else:
+        dims = vector_dims(listed.get("latestDefinition"))
+        if dims is None or dims < 1:
+            return False
+        pipeline = [
+            {
+                "$vectorSearch": {
+                    "index": name,
+                    "path": "embedding",
+                    "queryVector": [1.0] + [0.0] * (dims - 1),  # never a zero vector (cosine)
+                    "numCandidates": 1,
+                    "limit": 1,
+                }
+            }
+        ]
+    try:
+        reply = await coll.database.command(
+            "explain",
+            {"aggregate": coll.name, "pipeline": pipeline, "cursor": {}},
+            verbosity="queryPlanner",
+        )
+    except OperationFailure:
+        return False
+    return _has_lucene_metadata(reply)
+
+
+def _probe_kind(name: str, listed: Mapping[str, Any]) -> SearchKind | None:
+    """The listed ``type``, else the managed kind of ``name``, else ``None``."""
+    listed_type = listed.get("type")
+    if listed_type == "search":
+        return "search"
+    if listed_type == "vectorSearch":
+        return "vectorSearch"
+    for _coll, managed, kind in MANAGED_SEARCH_INDEXES:
+        if managed == name:
+            return kind
+    return None
+
+
+async def _classify(coll: Collection, name: str, kind: SearchKind, doc: Doc | None) -> EntryState:
+    """Classify one listing read; probes only a ``READY`` and queryable entry, exactly once."""
+    if doc is None:
+        return "absent"
+    if _is_stale(doc):
+        return "stale"
+    if doc.get("status") == "READY" and doc.get("queryable") is True:
+        probe_kind = _probe_kind(name, doc) or kind
+        return "live" if await probe_index_live(coll, name, probe_kind, doc) else "ghost"
+    # PENDING, BUILDING, STALE, FAILED or a missing status keep today's behaviour (S03-Q12).
+    return "live"
+
+
 # ---------------------------------------------------------------- collections
 
 
@@ -512,50 +626,129 @@ async def _create(coll: Collection, name: str, kind: SearchKind, desired: dict[s
     return True
 
 
+async def _guarded_drop(coll: Collection, name: str, tracked_id: str) -> bool:
+    """Drop a stuck stale entry by name, only if a re-read still shows it (S03-AC-32).
+
+    The re-read runs immediately before the drop and must show the same ``tracked_id`` with a
+    stale status (``DOES_NOT_EXIST`` / ``DELETING``); any other id or status (``PENDING``,
+    ``BUILDING``, ``READY``, ``STALE``, ``FAILED``) means no drop. It never probes. Code 27
+    (index not found) counts as already gone. Returns whether the drop was issued.
+    """
+    if name not in _MANAGED_NAMES:
+        raise ValueError(f"unmanaged search index {name!r}")
+    again = await _list_index(coll, name)
+    if again is None or again.get("id") != tracked_id or not _is_stale(again):
+        return False
+    try:
+        await coll.drop_search_index(name)
+    except OperationFailure as exc:
+        if exc.code != _INDEX_NOT_FOUND:
+            raise
+    return True
+
+
 async def _apply_one(
     coll: Collection,
     name: str,
     kind: SearchKind,
     desired: dict[str, Any],
-    existing: Doc | None,
+    doc: Doc | None,
+    state: EntryState,
+    observed_at: float,
     *,
+    dims: int,
+    db_name: str,
     timeout_s: float,
     poll_s: float,
+    stuck_s: float,
     sleep: Sleep,
     clock: Clock,
 ) -> ApplyStatus:
-    async def wait_gone(reason: str) -> None:
-        await _wait_gone(
-            coll, name, timeout_s=timeout_s, poll_s=poll_s, sleep=sleep, clock=clock, reason=reason
-        )
+    """One bounded resolution loop over ``absent`` / ``live`` / ``stale`` / ``ghost`` reads.
 
-    if existing is not None and _is_stale(existing):
-        # A stale entry is absent (S03-AC-28): never "unchanged", never updated or dropped.
-        await wait_gone(_GONE_STALE)
-        existing = None
-    if existing is None:
-        if await _create(coll, name, kind, desired):
-            return "created"
-        # Lost a create race: re-read and treat the index as existing.
-        existing = await _list_index(coll, name)
-        if existing is None:
-            raise IndexNotReady(name, "MISSING", _CREATE_RACE)
-        if _is_stale(existing):
-            last_status = _status(existing)
-            await wait_gone(_GONE_STALE)
+    A create is sent only right after a read that shows the name absent. A stale or ghost entry
+    is never ``unchanged``, never updated, never dropped by the S03-Q10 path and never
+    dimension-checked; the loop is bounded by ``timeout_s`` from its first stale or ghost
+    observation (S03-AC-28, S03-AC-29, S03-AC-32, S03-AC-33).
+    """
+    deadline: float | None = None
+    tracked_id: str | None = None
+    tracked_since = 0.0
+    dropped_ids: set[str] = set()
+    creates = 0
+    last_status: str | None = _status(doc) if doc is not None else None
+
+    async def reread() -> tuple[Doc | None, EntryState, float]:
+        fresh = await _list_index(coll, name)
+        return fresh, await _classify(coll, name, kind, fresh), clock()
+
+    while True:
+        if doc is None or state == "absent":
+            creates += 1
             if await _create(coll, name, kind, desired):
                 return "created"
-            raise IndexNotReady(name, last_status, _CREATE_RACE)
-    if definitions_match(desired, existing.get("latestDefinition")):
-        return "unchanged"
-    if kind == "search":
-        await coll.update_search_index(name, desired)
-        return "updated"
-    # atlas-local rejects update_search_index on vectorSearch (ADR-008 decision update).
-    await coll.drop_search_index(name)
-    await wait_gone(_GONE_AFTER_DROP)
-    await coll.create_search_index(SearchIndexModel(definition=desired, name=name, type=kind))
-    return "updated"
+            if creates >= 2:
+                raise IndexNotReady(name, last_status or "MISSING", _CREATE_RACE)
+            # Lost a create race: re-read and resolve the entry that is now listed.
+            doc, state, observed_at = await reread()
+            if doc is None:
+                raise IndexNotReady(name, "MISSING", _CREATE_RACE)
+            continue
+        last_status = _status(doc)
+        if state == "live":
+            latest = doc.get("latestDefinition")
+            if kind == "vectorSearch":
+                index_dims = vector_dims(latest)
+                if index_dims != dims:
+                    # Never drop-recreate on a dims change (D14), even after a re-read.
+                    raise DimensionMismatch(index_dims, dims, db_name)
+            if definitions_match(desired, latest):
+                return "unchanged"
+            if kind == "search":
+                await coll.update_search_index(name, desired)
+                return "updated"
+            # atlas-local rejects update_search_index on vectorSearch (ADR-008 decision update).
+            await coll.drop_search_index(name)
+            await _wait_gone(
+                coll,
+                name,
+                timeout_s=timeout_s,
+                poll_s=poll_s,
+                sleep=sleep,
+                clock=clock,
+                reason=_GONE_AFTER_DROP,
+            )
+            await coll.create_search_index(
+                SearchIndexModel(definition=desired, name=name, type=kind)
+            )
+            return "updated"
+        # stale or ghost: wait it out, drop it once if it is stuck under the same id.
+        if deadline is None:
+            deadline = observed_at + timeout_s
+        if state == "stale":
+            entry_id = doc.get("id")
+            if not isinstance(entry_id, str):
+                tracked_id = None  # a missing id never starts the stuck clock
+            elif entry_id != tracked_id:
+                tracked_id, tracked_since = entry_id, observed_at
+            if (
+                tracked_id is not None
+                and tracked_id not in dropped_ids
+                and clock() - tracked_since >= stuck_s
+                and await _guarded_drop(coll, name, tracked_id)
+            ):
+                dropped_ids.add(tracked_id)
+        else:
+            tracked_id = None  # a ghost phase never counts as stuck
+        now = clock()
+        if now >= deadline:
+            reason = _NOT_SERVED if state == "ghost" else _STILL_LISTED
+            drop_note = _DROP_ISSUED if dropped_ids else _NO_DROP
+            raise IndexNotReady(
+                name, last_status or "MISSING", f"{reason} after {timeout_s:g}s; {drop_note}"
+            )
+        await sleep(min(poll_s, deadline - now))
+        doc, state, observed_at = await reread()
 
 
 async def apply_indexes(
@@ -566,38 +759,53 @@ async def apply_indexes(
     db_name: str,
     timeout_s: float = APPLY_WAIT_S,
     poll_s: float = 0.25,
+    stuck_s: float = STUCK_ENTRY_S,
     sleep: Sleep = asyncio.sleep,
     clock: Clock = time.monotonic,
 ) -> list[tuple[str, str, ApplyStatus]]:
     """Create, keep or update both managed search indexes; ``contacts_search`` first.
 
-    Raises ``DimensionMismatch`` before any search-index write when the existing vector index
-    has other dimensions (S03-AC-6). Never drops ``contacts_search`` or unmanaged indexes. A
-    stale listed entry (``DOES_NOT_EXIST`` / ``DELETING``) is never dimension-checked; it is
-    waited out (``timeout_s``) and then created (S03-AC-28).
+    Raises ``DimensionMismatch`` before any search-index write when the existing, probe-confirmed
+    vector index has other dimensions (S03-AC-6). Never drops ``contacts_search`` or unmanaged
+    indexes, except the guarded drop of a stuck stale entry of a managed name (S03-AC-32). A
+    ``READY`` and queryable listing counts only after ``probe_index_live`` confirms it; an
+    unconfirmed (ghost) or stale (``DOES_NOT_EXIST`` / ``DELETING``) entry is never
+    dimension-checked, never ``unchanged`` and never updated: it is waited out and then created,
+    within ``timeout_s`` from its first observation (S03-AC-28, S03-AC-29, S03-AC-33).
+    ``stuck_s`` is the stuck-entry threshold (a test hook, not a setting).
     """
     desired = {
         name: desired_definition(name, definitions[name], dims=dims)
         for _c, name, _k in MANAGED_SEARCH_INDEXES
     }
-    existing = {
-        name: await _list_index(db[coll], name) for coll, name, _k in MANAGED_SEARCH_INDEXES
-    }
-    vec = existing[VECTOR_INDEX]
-    if vec is not None and not _is_stale(vec):
+    listed: dict[str, tuple[Doc | None, float]] = {}
+    for coll_name, name, _kind in MANAGED_SEARCH_INDEXES:
+        doc = await _list_index(db[coll_name], name)
+        listed[name] = (doc, clock())
+    states: dict[str, EntryState] = {}
+    for coll_name, name, kind in MANAGED_SEARCH_INDEXES:
+        states[name] = await _classify(db[coll_name], name, kind, listed[name][0])
+    vec = listed[VECTOR_INDEX][0]
+    if vec is not None and states[VECTOR_INDEX] == "live":
         index_dims = vector_dims(vec.get("latestDefinition"))
         if index_dims != dims:
             raise DimensionMismatch(index_dims, dims, db_name)
     results: list[tuple[str, str, ApplyStatus]] = []
     for coll_name, name, kind in MANAGED_SEARCH_INDEXES:
+        doc, observed_at = listed[name]
         status = await _apply_one(
             db[coll_name],
             name,
             kind,
             desired[name],
-            existing[name],
+            doc,
+            states[name],
+            observed_at,
+            dims=dims,
+            db_name=db_name,
             timeout_s=timeout_s,
             poll_s=poll_s,
+            stuck_s=stuck_s,
             sleep=sleep,
             clock=clock,
         )
@@ -622,11 +830,13 @@ async def wait_ready(
     sleep: Sleep = asyncio.sleep,
     clock: Clock = time.monotonic,
 ) -> float:
-    """Poll until ``name`` is ``READY`` and queryable; return the elapsed seconds.
+    """Poll until ``name`` is ``READY``, queryable and served; return the elapsed seconds.
 
-    With ``desired``, the listed ``latestDefinition`` must also match it (S03-AC-7). FAILED
-    raises at once; a timeout raises with the last status, ``MISSING`` when the index or the
-    collection does not exist (S03-AC-8). Never creates anything.
+    With ``desired``, the listed ``latestDefinition`` must also match it (S03-AC-7). A matching
+    ``READY`` read runs exactly one ``probe_index_live``; only a confirmed probe returns, and an
+    entry that never confirms times out as "listed READY but not served by the search engine"
+    (S03-AC-30). FAILED raises at once; a timeout raises with the last status, ``MISSING`` when
+    the index or the collection does not exist (S03-AC-8). Never creates or drops anything.
     """
     start = clock()
     deadline = start + timeout_s
@@ -644,7 +854,10 @@ async def wait_ready(
             if ready and (
                 desired is None or definitions_match(desired, doc.get("latestDefinition"))
             ):
-                return clock() - start
+                kind = _probe_kind(name, doc)
+                if kind is not None and await probe_index_live(coll, name, kind, doc):
+                    return clock() - start
+                message = _NOT_SERVED
         now = clock()
         if now >= deadline:
             raise IndexNotReady(name, status, message)

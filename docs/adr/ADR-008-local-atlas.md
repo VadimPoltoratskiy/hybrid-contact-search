@@ -99,3 +99,74 @@ The design needs Atlas Search (`$search`) and Atlas Vector Search (`$vectorSearc
 - Revisit trigger: if a newly pinned image accepts the in-place update,
   `test_s00_ac5_vector_update_in_place_rejected` fails. Then revisit this section and P03
   `apply_indexes`.
+
+## Amendment (2026-11-30): stale, ghost and stuck search-index listings
+- Status: Accepted. The user approved the fix ("fix both Atlas edge cases"). It adds to the
+  rules above and changes no earlier decision. Spec: SPEC-03 S03-AC-28..S03-AC-33, Decisions
+  S03-Q12 and S03-Q13.
+- Background: after a database drop, `$listSearchIndexes` can still list the dropped indexes
+  with status `DOES_NOT_EXIST` or `DELETING`. Since commit 4d3bff3, P03 apply treats those
+  entries as absent, waits up to 120 s until they leave the listing, then creates (S03-AC-28).
+  Two cases remained.
+- Evidence on `mongodb/mongodb-atlas-local:8.0.38` (mongot 1.80.0), spike of 2026-11-30 on
+  isolated scratch databases. Times are measured from the `dropDatabase` call:
+  - **Ghost READY (E1).** In some runs (about 1 in 8 in the first reproduction; 7 of 30 runs
+    in the probe-validation spike), the listing first shows the dropped index `READY` and
+    `queryable` true under its old id. It is listed from the first poll (about 0.08 to
+    0.10 s, right after the collections are recreated) until 0.115 to 0.604 s. It then turns
+    `DOES_NOT_EXIST` (about 0.5 to 0.7 s) and leaves the listing. An apply that reads inside
+    that window reported `unchanged`, the readiness wait succeeded on the ghost, and no index
+    was left. A `create_search_index` sent during the window returns normally and keeps the
+    old id, so it is a no-op.
+  - Ghost and live entries cannot be told apart from the listing. Both have the keys `id`,
+    `latestVersion`, `name`, `queryable`, `status` and `type`; `latestVersion` is 0;
+    `status` is `READY`; `queryable` is true; `latestDefinition` is the same. There is no
+    collection uuid and no message. Comparing ids from before and after the drop works,
+    because the ghost keeps the old id, but apply has no memory across the drop. Comparing
+    the timestamp of the index id (an ObjectId) with the oplog `create` entry of the
+    collection uuid (from `listCollections` `info.uuid`) was not deterministic.
+  - Queries cannot tell them apart either. During a ghost window on the recreated empty
+    collection, `$search` (`contacts_search`, `$limit` 1) and `$vectorSearch`
+    (`contact_chunks_vec`, limit 1) return an empty result with no error: 32 of 32 probes,
+    about 8 to 21 ms each. Their explain output has no `explain.query` and no
+    `explain.metadata.lucene`, the same as a query against an index that does not exist.
+  - **Deterministic signal:** explain with `queryPlanner` verbosity of a one-result `$search`
+    or `$vectorSearch` (query vector of the index's `numDimensions`) carries
+    `explain.metadata.lucene` (with `totalSegments` and `totalDocs`) and `explain.query` only
+    when mongot serves the index. This held for live indexes on empty and on filled
+    collections. Result: 0 mismatches across about 60 live samples and about 160 ghost or
+    stale samples (164 ghost `READY` samples in the validation spike, all without `lucene`).
+  - **Stuck entry (E2).** If the database is dropped while a just-created `vectorSearch`
+    index is still `PENDING`, a `DOES_NOT_EXIST` entry can stay listed for more than
+    5 minutes. A `create_search_index` under that name is then a silent no-op.
+    `dropSearchIndex` on the name clears it at once: gone from the listing after 0.013 to
+    0.023 s (5 of 5 runs). The drop is not idempotent at the server: a second drop raises
+    `OperationFailure` code 27 `IndexNotFound` ("Index contact_chunks_vec not found in
+    <db>.contact_chunks"). A create afterwards gets a new id, `PENDING` or `BUILDING`, then
+    `READY` in 0 to 0.27 s. With the guarded drop in place, apply reported `created` for both
+    indexes, both reached `READY`, and the explain showed `lucene` metadata.
+  - Risk: an unguarded `drop_search_index` on a live `READY` index of the current collection
+    drops it at once (the listing is empty after under 0.05 s, for both `contacts_search` and
+    `contact_chunks_vec`).
+- Rule (P03 `apply_indexes` and the readiness wait):
+  - Never trust a `READY` and `queryable` listing on its own. Before reporting `unchanged`,
+    updating, refusing on `numDimensions`, or ending the readiness wait, confirm the index
+    with the read-only explain probe. If `explain.metadata.lucene` is missing, or the probe
+    raises, the entry is stale: wait until it leaves the listing, then create.
+  - A settle re-read (several polls over a window of at least 5 times the longest observed
+    ghost, about 3 s) was considered and rejected. The probe is deterministic and adds no wait
+    to a normal run.
+  - A `DOES_NOT_EXIST` or `DELETING` entry still listed under the same id after a short
+    bounded wait is dropped by name. The listing is re-read just before the drop, and the
+    drop is issued only if that re-read shows the same id with a stale status, so a live
+    index is never dropped. Code 27 means the entry is already gone. Then apply waits until
+    the name leaves the listing and creates the index.
+  - The whole stale, ghost and stuck path stays inside the 120-second index wait limit.
+    Apply exits non-zero naming the index, its last status and whether a drop was issued.
+  - The length of the "short bounded wait" is open in SPEC-03 ([NEEDS CLARIFICATION] 1,
+    proposed default 10 s).
+- Revisit trigger: when the pinned image changes, re-run the drop-and-recreate loop. If ghost
+  entries no longer appear and stuck entries clear by themselves, the probe and the guarded
+  drop can stay as cheap safeguards. If the explain output changes shape (for example
+  `metadata.lucene` is renamed), the probe stops confirming live indexes and the S03-AC-31
+  integration test fails, so revisit this section before upgrading.
