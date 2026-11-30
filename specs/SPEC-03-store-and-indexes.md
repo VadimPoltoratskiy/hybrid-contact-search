@@ -2,7 +2,7 @@
 Status: approved
 Area: store
 Phases: P03
-Owns: S03-AC-1..S03-AC-25   Depends on: SPEC-01 (synthetic CRM contacts, gazetteer coordinates), SPEC-02 (chunk document content, `embedding_model` value, AC-10, AC-11, AC-12, caller of the dimension and embedding-model guards, S02-AC-29 refusal code), SPEC-04 (consumer of both indexes; AC-3, AC-5, AC-13; `search_log` record shape), P00 foundation (Atlas capability test, shared search-visibility wait, email/phone normalisation, geohash), ADR-001, ADR-002, ADR-007, ADR-008, ADR-012
+Owns: S03-AC-1..S03-AC-27   Depends on: SPEC-01 (synthetic CRM contacts, gazetteer coordinates), SPEC-02 (chunk document content, `embedding_model` value, AC-10, AC-11, AC-12, caller of the dimension and embedding-model guards, S02-AC-29 refusal code), SPEC-04 (consumer of both indexes and of the `contact_chunks` place secondary indexes, S04-AC-71; AC-3, AC-5, AC-13; `search_log` record shape), P00 foundation (Atlas capability test, shared search-visibility wait, email/phone normalisation, geohash), ADR-001, ADR-002, ADR-007, ADR-008, ADR-012, ADR-015
 
 ## Context
 
@@ -21,7 +21,9 @@ one database per provider (`hcs_fake`, `hcs_openai`, ADR-007), queried with pymo
 (ADR-012). mongot is eventually consistent after writes (BLUEPRINT A.6.5), so this area also
 owns the `hcs indexes wait` step that makes writes visible to search before tests and eval run.
 D12 adds the `search_log` collection, which this spec creates; its record shape belongs to
-SPEC-04.
+SPEC-04. ADR-015 adds four `contact_chunks` secondary indexes on the tenant and a place field,
+which serve SPEC-04's model-free degraded chunk lookup (S04-AC-71) from mongod, without mongot
+(S03-AC-26, S03-AC-27).
 
 This spec also owns the Mongo-side behaviour of the two ingestion-facing stores in the P03
 owned paths (BLUEPRINT DAG): the ingest store (hashes, chunk upsert, shrink-delete, DLQ,
@@ -41,7 +43,8 @@ Binding principles for this area:
   untrusted text are stored only as values at fixed field paths, never as keys or operators.
 - **P4** (idempotent): index apply, contact seeding and chunk upserts can be re-run with the
   same result (S03-AC-4, S03-AC-14, S03-AC-17).
-- **P5** (cheapest step): an unchanged index is never rebuilt (S03-AC-4).
+- **P5** (cheapest step): an unchanged index is never rebuilt (S03-AC-4), and an existing
+  secondary index is never rebuilt (S03-AC-26).
 - **P6** (evidence): stored chunks keep `text`, `source` and `event_date`, which SPEC-04 returns
   as evidence.
 - **P7** (no invented metrics): this area computes no metrics and never writes to
@@ -132,6 +135,8 @@ Binding principles for this area:
 | S03-AC-23 | When fixture chunks of two tenants and several agents are stored and visible to search, the system shall return, for a `contact_chunks_vec` query whose filter combines `tenant_id` equality, `agent_ids` `$in`, `geohash6` `$in`, `features` `$in` and an `event_date` range, exactly the fixture `chunk_id` values that satisfy every condition, and the `contacts_search` smoke queries run with `tenant_id` `equals` and `agent_ids` `in` inside `compound.filter` shall exclude every contact of the other tenant and of agents outside the list. |
 | S03-AC-24 | When `contact_chunks_vec` is created or updated and documents are written to `contact_chunks`, `ingest_state` and `dead_letter`, the system shall leave the stored `contacts_search` definition unchanged and return the same `contact_id` list, in the same order, for every S03-AC-22 smoke query as before those writes. |
 | S03-AC-25 | If, at the start of an ingest run, `contact_chunks` in `HCS_DB` holds at least one chunk whose `embedding_model` differs from the configured embedder's `<model>@<dims>` identifier, then the system shall refuse the run before reading any source, exit with status 2 (the `hcs ingest` refusal code, SPEC-02 S02-AC-29) with a message naming the configured `embedding_model`, one stored `embedding_model` that differs and `HCS_DB`, and write nothing to any collection. |
+| S03-AC-26 | When `hcs indexes apply` runs, the system shall ensure that `contact_chunks` carries the secondary indexes (`tenant_id`, `geohash6`), (`tenant_id`, `geohash5`), (`tenant_id`, `zip`) and (`tenant_id`, `city`), creating each one that is missing, also on a database whose collections and other indexes already exist, leaving unchanged every existing index with the same key pattern, and changing no document, search index, search-index status line or other secondary index; a second run shall create nothing. |
+| S03-AC-27 | When `contact_chunks` holds chunks of two tenants and a plain query filters on `tenant_id` equality together with `geohash6` or `geohash5` membership in a list of cells, or with `zip` or `city` equality, the system shall answer it from mongod with a winning plan that scans the matching S03-AC-26 index (no collection scan), and shall return exactly the fixture chunks of that tenant that satisfy the place condition, without waiting for search-index visibility. |
 
 ## Diagrams
 
@@ -429,6 +434,7 @@ shape and writes are SPEC-04's (B7, D12).
 | `contacts` | (`tenant_id`, `email`), (`tenant_id`, `phone`), (`tenant_id`, `geohash6`) | contact-directory lookups (S03-AC-21) |
 | `contact_chunks` | `chunk_id` unique | upsert key (S03-AC-17) |
 | `contact_chunks` | (`doc_id`, `ordinal`) | shrink-delete (S03-AC-18) |
+| `contact_chunks` | (`tenant_id`, `geohash6`), (`tenant_id`, `geohash5`), (`tenant_id`, `zip`), (`tenant_id`, `city`) | SPEC-04 degraded chunk lookup by place under the tenant scope (S04-AC-71, S04-AC-72; S03-AC-26, S03-AC-27; ADR-015). The agent-visibility condition is applied in the same query on the fetched index range. |
 | `ingest_state` | `_id` per kind (layout above) | one hash per doc, one watermark per source, one record per run |
 | `dead_letter` | (`run_id`, `stage`, `doc_id`) unique where `doc_id` is non-null; `run_id` | idempotent DLQ writes; per-run counts |
 | `search_log` | `search_id` unique | SPEC-04 lookups |
@@ -499,6 +505,9 @@ DESIGN 7.5 migration.
 | Same DLQ triple written twice within a run | One record (Decisions S03-Q2 uniqueness). |
 | Email or phone that exists only in another tenant | Contact directory returns nothing for this tenant (S03-AC-21). |
 | Cross-tenant and restricted-agent scope in smoke queries | Other tenant's and other agents' contacts and chunks excluded inside the index (S03-AC-23). |
+| Database created before S03-AC-26 (place indexes absent) | `hcs indexes apply` creates the four `contact_chunks` place indexes, reports both search indexes as before (`unchanged` when unchanged) and changes no document (S03-AC-26). Until it runs, the SPEC-04 chunk query still answers, through a collection scan. |
+| A place index already exists under another name with the same key pattern | Left unchanged; never an index-conflict error, never a duplicate (S03-AC-26). |
+| Chunk written moments ago | Visible to the plain place query at once (mongod), even while mongot has not indexed it yet (S03-AC-27). |
 | Semantic flag off (`HCS_SEMANTIC_ENABLED=false`) | No effect on this area: collections and indexes stay; nothing has to be reverted to roll back (DESIGN 7.4, AC-13 owned by SPEC-04). |
 
 ## Untrusted-input handling
@@ -537,6 +546,7 @@ IDs are kept so references from this and other specs stay valid.
 | S03-Q8 | Out of scope: no `--timeout` flag and no `hcs indexes status` or `hcs indexes smoke` subcommand; the wait limits stay fixed (120 s, 30 s) and the smoke queries stay integration tests (Non-goals). |
 | S03-Q9 | Out of scope: no `autocomplete` mapping on `first_name` or `last_name`; the lexical baseline (A.7) keeps fuzzy `text` only (P1; Non-goals). |
 | S03-Q10 | Amended 2026-11-29, after the P00 gate (approved by the user). atlas-local 8.0.38 (mongot 1.80.0) rejects `updateSearchIndex` on a `vectorSearch` index with code 2 `BadValue` (`"mappings" is required`), and adding `type` gives code 40415. A drop and recreate under the same name reaches `READY` in under a second (`tests/integration/test_atlas_capabilities.py`). S03-AC-5 therefore reads "definition change applied idempotently (vector: drop and recreate)". A `contact_chunks_vec` definition change is dropped, polled until it is gone from `list_search_indexes`, recreated, and waited on until queryable. `contacts_search` keeps the in-place update. The brief window in which the vector index cannot be queried is accepted for this project; production Atlas supports in-place update. A `numDimensions` change is still refused (S03-AC-6) and never recreated (ADR-008 "Decision update (2026-11-29)"). |
+| S03-Q11 | 2026-11-30, user-approved (SPEC-04 Decision S04-Q29, change B; ADR-015). SPEC-04's degraded branch gains a model-free chunk lookup that reads `contact_chunks` by tenant and place with a plain query, not through `contact_chunks_vec`. Four secondary indexes serve it: (`tenant_id`, `geohash6`), (`tenant_id`, `geohash5`), (`tenant_id`, `zip`), (`tenant_id`, `city`), created idempotently by `hcs indexes apply` with the other secondary indexes, also on an existing database. Cost: four more index entries per chunk write and the index storage; no search-index definition changes, so `contacts_search` and the lexical baseline are untouched (S03-AC-24). Folded into S03-AC-26, S03-AC-27, Contracts "Secondary (non-search) indexes" and edge cases. |
 
 ## Traceability
 
@@ -567,6 +577,8 @@ IDs are kept so references from this and other specs stay valid.
 | S03-AC-23 | BLUEPRINT P03 "smoke hits for both search types", A.6.3, A.6.4; constitution P2; AC-5 filter fields | `test_s03_ac23_*` | integration |
 | S03-AC-24 | DESIGN 7 step 1 "lexical search is unchanged"; constitution P1; supports AC-13 (SPEC-04) | `test_s03_ac24_*` | integration |
 | S03-AC-25 | ADR-007 (vectors from different providers never mix in one index); BLUEPRINT D14; SPEC-02 S02-AC-27 (`embedding_model` format), S02-AC-29 (exit 2), S02-Q12; Decisions S03-Q3 | `test_s03_ac25_*` | integration |
+| S03-AC-26 | ADR-015; SPEC-04 S04-AC-71, S04-AC-72; constitution P4, P5; BLUEPRINT P03 "Idempotent index apply"; Decisions S03-Q11 | `test_s03_ac26_*` | integration |
+| S03-AC-27 | ADR-015; SPEC-04 S04-AC-71, S04-AC-78; constitution P2; BLUEPRINT A.6.5 (mongot lag applies to search indexes only); Decisions S03-Q11 | `test_s03_ac27_*` | integration |
 
 ## Verification
 
@@ -600,3 +612,5 @@ All recipes assume `docker compose up -d --wait`. Coverage check for any criteri
 | S03-AC-23 | `uv run pytest -m integration -q -k s03_ac23`: fixture chunks embedded with the hashing fake embedder in an isolated database; the combined filter returns exactly the expected `chunk_id`s; the scoped lexical queries return no other-tenant or other-agent contact. |
 | S03-AC-24 | `uv run pytest -m integration -q -k s03_ac24`: record the smoke-query results and the `contacts_search` definition, create and update `contact_chunks_vec`, write chunks, `ingest_state` and `dead_letter` documents, wait, then compare: identical. In `make e2e`, the lexical curl checks after `hcs ingest --all` match those before it. |
 | S03-AC-25 | `uv run pytest -m integration -q -k s03_ac25`: in an isolated database holding fixture chunks with `embedding_model` `text-embedding-3-small@512`, an ingest run configured with the fake embedder (`hashing-v1@512`) exits 2 naming both values and `HCS_DB`, a spy source records no reads, and every collection count and `ingest_state` are unchanged; with an empty `contact_chunks`, or chunks carrying `hashing-v1@512`, the guard passes. |
+| S03-AC-26 | `uv run pytest -m integration -q -k s03_ac26`: on a test database created with the previous secondary-index set, apply adds exactly the four `contact_chunks` place indexes, prints the same search-index status lines, and leaves document counts and `contacts_search` unchanged; a second apply lists the same index set; with a pre-existing (`tenant_id`, `geohash6`) index under another name, apply succeeds and adds no duplicate. Manually: `uv run hcs indexes apply` then list the `contact_chunks` indexes. |
+| S03-AC-27 | `uv run pytest -m integration -q -k s03_ac27`: fixture chunks of two tenants; for each of `geohash6` in 9 cells, `geohash5` in 9 cells, `zip` and `city`, the query plan's winning stage scans the matching place index (no `COLLSCAN`) and the result is exactly the expected tenant's chunks at that place; a chunk inserted just before the query is returned without a visibility wait. |

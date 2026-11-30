@@ -70,7 +70,8 @@ OLIVE_QUERY: Final = "contacts around Olive Way"
 HOLLOWMERE_QUERY: Final = "people living by Hollowmere"
 CITY_QUERY: Final = "contacts in Harrow Bay"
 ZIP_QUERY: Final = "who do we know near 40714"
-PLACE_QUERY: Final = "Dana Pedersen house with a pool near Lakeview Drive"
+# No rule-derived content (P04h): the place-only branch (S04-AC-63, S04-AC-70).
+PLACE_QUERY: Final = "Dana Pedersen near Lakeview Drive"
 
 
 def _circle(point: tuple[float, float]) -> GeoCircle:
@@ -313,7 +314,7 @@ async def test_s04_ac63_coarse_place_is_only_condition(query: str, coarse: Locat
 
 async def test_s04_ac63_fine_first() -> None:
     h = _harness(parse_timeout_ms=0)
-    await h.search.search(scn.LEAD_A, "Harrow Bay buyers near Hollowmere")
+    await h.search.search(scn.LEAD_A, "Harrow Bay contacts near Hollowmere")
     assert _place_calls(h) == [_near_only(HOLLOWMERE_POINT)]
 
 
@@ -419,6 +420,8 @@ async def test_ac09_place_query_returns_only_lexical_lists(
     h = _harness(store_kwargs={"lexical_script": script}, rrf_k=60, **kwargs)
     response = await h.search.search(scn.LEAD_A, PLACE_QUERY)
     assert response.degraded is True, case
+    assert response.query_class == "descriptive"
+    assert h.store.calls_to("chunks_at_place") == []
     base_hits = [hits for q, hits in seen if q == baseline_query(PLACE_QUERY)]
     place_hits = [hits for q, hits in seen if _is_place_query(q)]
     assert len(base_hits) == 1

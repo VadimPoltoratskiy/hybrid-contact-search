@@ -22,6 +22,8 @@ from contact_search.domain.models import (
     ContactRef,
     LexicalHit,
     LexicalQuery,
+    LocationFilter,
+    PlaceChunk,
     SearchEvent,
     SearchRecord,
     SecurityScope,
@@ -37,6 +39,7 @@ _EARTH_RADIUS_M = 6_371_000.0
 
 type LexicalScript = Callable[[SecurityScope, LexicalQuery], list[LexicalHit]]
 type VectorScript = Callable[[SecurityScope, VectorQuery], list[VectorHit]]
+type PlaceChunkScript = Callable[[SecurityScope, LocationFilter], list[PlaceChunk]]
 
 
 @dataclass(frozen=True)
@@ -92,6 +95,7 @@ class InMemorySearchStore:
         *,
         lexical_script: LexicalScript | None = None,
         vector_script: VectorScript | None = None,
+        place_chunk_script: PlaceChunkScript | None = None,
         raise_on: Mapping[str, BaseException] | None = None,
         delay_s: Mapping[str, float] | None = None,
     ) -> None:
@@ -103,6 +107,7 @@ class InMemorySearchStore:
         }
         self.lexical_script = lexical_script
         self.vector_script = vector_script
+        self.place_chunk_script = place_chunk_script
         self.raise_on: dict[str, BaseException] = dict(raise_on or {})
         self.delay_s: dict[str, float] = dict(delay_s or {})
         self.calls: list[Call] = []
@@ -279,6 +284,34 @@ class InMemorySearchStore:
         ]
         self._exit("fetch_chunks")
         return views
+
+    # -------------------------------------------------------------- degraded place chunks
+
+    async def chunks_at_place(
+        self, scope: SecurityScope, place: LocationFilter
+    ) -> list[PlaceChunk]:
+        await self._enter("chunks_at_place", scope, place)
+        if self.place_chunk_script is not None:
+            found = list(self.place_chunk_script(scope, place))
+        else:
+            wanted = set(place.values)
+            found = [
+                PlaceChunk(
+                    chunk_id=doc["chunk_id"],
+                    doc_id=doc["doc_id"],
+                    source=doc["source"],
+                    event_date=_event_day(doc["event_date"]),
+                    text=doc["text"],
+                    links=_links(doc),
+                    property_type=doc.get("property_type"),
+                    features=tuple(doc.get("features") or ()),
+                    intent=doc.get("intent"),
+                )
+                for _, doc in sorted(self.chunks.items())
+                if _visible(doc, scope) and doc.get(place.field) in wanted
+            ]
+        self._exit("chunks_at_place")
+        return found
 
 
 class InMemorySearchLog:

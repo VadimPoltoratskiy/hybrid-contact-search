@@ -60,7 +60,13 @@ def test_s00_ac8_methods_are_async() -> None:
 
 def test_s00_ac8_search_store_requires_scope() -> None:
     methods = _methods(ports.SearchStore)
-    assert set(methods) == {"lexical_search", "vector_search", "hydrate_contacts", "fetch_chunks"}
+    assert set(methods) == {
+        "lexical_search",
+        "vector_search",
+        "hydrate_contacts",
+        "fetch_chunks",
+        "chunks_at_place",
+    }
     for name, fn in methods.items():
         params = list(inspect.signature(fn).parameters.values())
         scope = inspect.signature(fn).parameters.get("scope")

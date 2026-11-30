@@ -2,6 +2,7 @@
 
 import copy
 import inspect
+import traceback
 import typing
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -14,15 +15,19 @@ from contact_search import ports
 from contact_search.adapters.mongo.pipelines import (
     CHUNK_PROJECTION,
     CONTACT_PROJECTION,
+    PLACE_CHUNK_PROJECTION,
     chunk_fetch_filter,
     hydrate_filter,
     lexical_pipeline,
+    place_chunk_filter,
     vector_pipeline,
 )
 from contact_search.adapters.mongo.search_store import MongoSearchStore
 from contact_search.domain.models import (
     ContactLink,
     LexicalQuery,
+    LocationFilter,
+    PlaceChunk,
     SecurityScope,
     StoreError,
     StoreUnavailable,
@@ -258,3 +263,84 @@ async def test_s04_ac27_lexical_and_contact_mapping() -> None:
     assert [(r.contact_id, r.first_name, r.last_name) for r in refs] == [
         (scn.DANA, "Dana", "Pedersen")
     ]
+
+
+# ---------------------------------------------------------------- S04-AC-71, S04-AC-76
+
+PLACE = LocationFilter(field="geohash6", values=("9v6kpd", "9v6kpe"))
+
+
+async def test_s04_ac4_empty_agents_chunks_at_place_no_query() -> None:
+    db = FakeDb()
+    assert await _store(db).chunks_at_place(EMPTY, PLACE) == []
+    assert db.all_calls() == []
+
+
+async def test_s04_ac71_chunks_at_place_find_shape() -> None:
+    db = FakeDb()
+    assert await _store(db).chunks_at_place(SCOPE, PLACE) == []
+    assert db["contact_chunks"].calls == [
+        ("find", (place_chunk_filter(SCOPE, PLACE), PLACE_CHUNK_PROJECTION))
+    ]
+    assert db.all_calls() == db["contact_chunks"].calls
+    assert all(method != "aggregate" for method, _ in db.all_calls())
+
+
+async def test_s04_ac71_chunks_at_place_maps_documents() -> None:
+    minus5 = timezone(timedelta(hours=-5))
+    db = FakeDb()
+    db["contact_chunks"].docs.extend(
+        [
+            _chunk_doc(
+                datetime(2026, 4, 18, 23, 0, tzinfo=minus5),
+                features=["pool", "solar"],
+                property_type="house",
+                intent="seller",
+            ),
+            {
+                **_chunk_doc(datetime(2026, 4, 18, tzinfo=UTC).replace(tzinfo=None)),  # naive
+                "chunk_id": "showing_notes:1002:0",
+            },
+        ]
+    )
+    chunks = await _store(db).chunks_at_place(SCOPE, PLACE)
+    assert [type(c) for c in chunks] == [PlaceChunk, PlaceChunk]
+    first, second = chunks
+    assert first.event_date == date(2026, 4, 19)
+    assert first.features == ("pool", "solar")
+    assert first.property_type == "house"
+    assert first.intent == "seller"
+    assert first.links == (ContactLink(contact_id=scn.DANA, confidence=1.0, method="contact_id"),)
+    assert second.event_date == date(2026, 4, 18)
+    assert second.features == ()
+    assert second.property_type is None
+    assert second.intent is None
+
+
+@pytest.mark.parametrize(
+    ("db_setup", "expected"),
+    [
+        ("operation_failure", StoreError),
+        ("network", StoreUnavailable),
+        ("bad_property_type", StoreError),
+    ],
+)
+async def test_s04_ac76_chunks_at_place_errors_are_store_errors(
+    db_setup: str, expected: type[StoreError]
+) -> None:
+    db = FakeDb()
+    if db_setup == "operation_failure":
+        db["contact_chunks"].raise_on["find"] = OperationFailure(DRIVER_TEXT, code=2)
+    elif db_setup == "network":
+        db["contact_chunks"].raise_on["find"] = AutoReconnect(DRIVER_TEXT)
+    else:
+        db["contact_chunks"].docs.append(
+            _chunk_doc(datetime(2026, 4, 18, tzinfo=UTC), property_type="castle")
+        )
+    with pytest.raises(StoreError) as info:
+        await _store(db).chunks_at_place(SCOPE, PLACE)
+    assert type(info.value) is expected
+    assert info.value.args == ("chunks_at_place",)
+    rendered = "".join(traceback.format_exception(info.value)) + repr(info.value)
+    assert DRIVER_TEXT not in rendered
+    assert "castle" not in str(info.value)

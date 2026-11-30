@@ -33,7 +33,16 @@ from contact_search.domain.models import (
     ParsedProperty,
     ParsedQuery,
 )
-from contact_search.domain.vocab import FEATURES, INTENTS, PROPERTY_TYPES
+from contact_search.domain.vocab import (
+    FEATURES,
+    INTENTS,
+    PROPERTY_TYPES,
+    find_features,
+    find_intent,
+    find_property_type,
+    find_relative_date,
+    resolve_relative_date,
+)
 
 TIMEFRAME_WINDOW_YEARS: Final = TIMEFRAME_MAX_YEARS
 EXPLAIN_MAX_CHARS: Final = 300
@@ -263,6 +272,27 @@ def validate_parsed_query(raw: object, *, today: date) -> ValidationResult:
         semantic_text=semantic_text,
     )
     return ValidationResult(parsed=parsed, drops=tuple(drops), malformed=False)
+
+
+def derive_rule_content(normalized: str, *, today: date) -> ParsedQuery:
+    """Content constraints from the normalised query by the P00 vocabulary rules only
+    (S04-AC-69, ADR-015): every controlled feature (first-occurrence order, de-duplicated), the
+    first property-type word, the first intent word and the first relative-date phrase resolved
+    against ``today``.
+
+    Beds are never derived (S04-Q30), and ``name_fragment``, ``location_text`` and
+    ``semantic_text`` stay ``None``. The text only selects controlled values: nothing from it is
+    copied into the result, which never passes through ``validate_parsed_query`` (SEC-P3).
+    """
+    phrase = find_relative_date(normalized)
+    return ParsedQuery(
+        property=ParsedProperty(
+            type=find_property_type(normalized),
+            features=tuple(find_features(normalized)),
+        ),
+        intent=find_intent(normalized),
+        timeframe=resolve_relative_date(phrase, today) if phrase is not None else None,
+    )
 
 
 def embed_text(parsed: ParsedQuery, normalized_query: str) -> str:

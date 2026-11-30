@@ -1,6 +1,8 @@
 """Mongo implementation of ``ports.SearchStore`` (SPEC-04, ADR-012, D5, D6, SEC-P2).
 
-Every method takes a required ``scope`` with no default. An empty ``visible_agent_ids`` returns
+Every method takes a required ``scope`` with no default: ``lexical_search``, ``vector_search``,
+``hydrate_contacts``, ``fetch_chunks`` and ``chunks_at_place`` (the degraded place chunk query,
+plain ``find``, S04-AC-71, ADR-015). An empty ``visible_agent_ids`` returns
 ``[]`` without sending a query (fail closed, S04-AC-4). Pipelines and filters come from the pure
 builders in ``pipelines.py``.
 
@@ -23,9 +25,11 @@ from pymongo.errors import AutoReconnect, ConnectionFailure, PyMongoError
 from contact_search.adapters.mongo.pipelines import (
     CHUNK_PROJECTION,
     CONTACT_PROJECTION,
+    PLACE_CHUNK_PROJECTION,
     chunk_fetch_filter,
     hydrate_filter,
     lexical_pipeline,
+    place_chunk_filter,
     vector_pipeline,
 )
 from contact_search.domain.models import (
@@ -33,6 +37,8 @@ from contact_search.domain.models import (
     ContactRef,
     LexicalHit,
     LexicalQuery,
+    LocationFilter,
+    PlaceChunk,
     SecurityScope,
     StoreError,
     StoreUnavailable,
@@ -109,6 +115,17 @@ def _chunk_view(doc: Doc) -> ChunkView:
     return ChunkView.model_validate(_chunk_fields(doc))
 
 
+def _place_chunk(doc: Doc) -> PlaceChunk:
+    return PlaceChunk.model_validate(
+        {
+            **_chunk_fields(doc),
+            "property_type": doc.get("property_type"),
+            "features": tuple(doc.get("features") or ()),
+            "intent": doc.get("intent"),
+        }
+    )
+
+
 def _lexical_hit(doc: Doc) -> LexicalHit:
     return LexicalHit.model_validate(
         {
@@ -176,3 +193,15 @@ class MongoSearchStore:
             )
             docs = await cursor.to_list()
             return [_chunk_view(d) for d in docs]
+
+    async def chunks_at_place(
+        self, scope: SecurityScope, place: LocationFilter
+    ) -> list[PlaceChunk]:
+        if not scope.visible_agent_ids:
+            return []
+        async with store_operation("chunks_at_place"):
+            cursor = self._chunks.find(
+                place_chunk_filter(scope, place), projection=PLACE_CHUNK_PROJECTION
+            )
+            docs = await cursor.to_list()
+            return [_place_chunk(d) for d in docs]

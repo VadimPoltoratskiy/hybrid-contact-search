@@ -292,6 +292,15 @@ class VectorHit(ChunkView):
     score: float
 
 
+class PlaceChunk(ChunkView):
+    """A chunk returned by the degraded place lookup (S04-AC-71, ADR-015): the ``ChunkView``
+    fields plus the fields the S04-AC-73 match count reads."""
+
+    property_type: PropertyType | None = None
+    features: tuple[str, ...] = ()
+    intent: Intent | None = None
+
+
 class EvidencePassage(_Frozen):
     chunk_id: str
     text: str

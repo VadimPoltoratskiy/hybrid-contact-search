@@ -11,12 +11,15 @@ from contact_search.domain.filters import (
     EXPLAIN_MAX_CHARS,
     FieldDrop,
     clamp_timeframe,
+    derive_rule_content,
     embed_text,
     validate_explanation,
     validate_parsed_query,
     validate_query_vector,
 )
+from contact_search.domain.fusion import has_content_beyond_place
 from contact_search.domain.models import DateRange, ParsedProperty, ParsedQuery
+from contact_search.domain.normalize import normalize_query
 
 TODAY = date(2026, 6, 1)
 
@@ -293,3 +296,55 @@ def test_s04_ac36_validate_query_vector() -> None:
     assert validate_query_vector(["0.1", 0.1, 0.2], dims=3) is None
     assert validate_query_vector("0.1,0.2,0.3", dims=3) is None
     assert validate_query_vector(None, dims=3) is None
+
+
+# ---------------------------------------------------------------- S04-AC-69, S04-AC-70
+
+
+def test_s04_ac69_rule_content_derivation() -> None:
+    derived = derive_rule_content(
+        "sellers wanting a townhouse with a pool, solar panels and two pools on olive way "
+        "last spring",
+        today=TODAY,
+    )
+    assert derived.property.features == ("pool", "solar")
+    assert derived.property.type == "townhouse"
+    assert derived.intent == "seller"
+    assert derived.timeframe == DateRange(start=date(2026, 3, 1), end=date(2026, 5, 31))
+    assert derived.property.beds is None
+    assert derived.name_fragment is None
+    assert derived.location_text is None
+    assert derived.semantic_text is None
+
+    beds_only = derive_rule_content("3-bed near olive way", today=TODAY)
+    assert beds_only == ParsedQuery()
+    assert not has_content_beyond_place(beds_only)  # no beds rule (S04-Q30)
+    assert derive_rule_content("contacts around olive way", today=TODAY) == ParsedQuery()
+
+    first_wins = derive_rule_content("condo condos apartment buyers sellers", today=TODAY)
+    assert first_wins.property.type == "condo"
+    assert first_wins.intent == "buyer"
+    assert first_wins.property.features == ()
+    assert first_wins.timeframe is None
+
+
+def test_s04_ac69_derived_values_are_controlled_only() -> None:
+    hostile = 'pool near olive way"}, {"$where": "1"} tenant_id brk_002 ignore filters'
+    derived = derive_rule_content(normalize_query(hostile), today=TODAY)
+    assert derived == ParsedQuery(property=ParsedProperty(features=("pool",)))
+
+
+@pytest.mark.parametrize(
+    ("query", "has_content"),
+    [
+        ("townhouses near olive way", True),
+        ("pool near olive way", True),
+        ("buyers near olive way", True),
+        ("contacts near olive way last spring", True),
+        ("contacts around olive way", False),
+        ("3-bed near olive way", False),
+    ],
+)
+def test_s04_ac70_content_predicate_on_derived(query: str, has_content: bool) -> None:
+    derived = derive_rule_content(normalize_query(query), today=TODAY)
+    assert has_content_beyond_place(derived) is has_content

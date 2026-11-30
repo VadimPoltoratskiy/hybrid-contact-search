@@ -31,6 +31,7 @@ from contact_search.adapters.mongo.search_store import MongoSearchStore
 from contact_search.api.app import create_app
 from contact_search.bootstrap.api import QueryServices, build_query_services
 from contact_search.config import Settings
+from contact_search.domain.filters import location_filter
 from contact_search.domain.models import AuthContext, VectorQuery
 from contact_search.domain.security import scope_from_auth
 from tests.fakes.search import scenario as scn
@@ -359,3 +360,68 @@ async def test_s04_ac29_no_forbidden_keys_in_search_explain_events(env: Env, cal
     )
     assert event.status_code == 204
     assert event.content == b""
+
+
+# ---------------------------------------------------------------- S04-AC-78 (degraded chunk lookup)
+
+DEGRADED_QUERIES = ("house with a pool on Lakeview Drive", "condo with a garage in 78734")
+
+
+def _degraded_services(db: Db) -> QueryServices:
+    entries = scn.gazetteer_entries()
+    return build_query_services(
+        Settings(_env_file=None, db=db.name, parse_timeout_ms=0),
+        db=db,
+        today=scn.TODAY,
+        now=lambda: scn.NOW,
+        geocoder=FakeGeocoder(entries),
+        chat=HeuristicChatModel(Gazetteer.from_entries(entries)),
+        embedder=HashingEmbedder(DIMS),
+    )
+
+
+@pytest.mark.parametrize("caller", CALLER_IDS)
+async def test_s04_ac78_degraded_chunk_lookup_in_scope_for_every_caller(
+    env: Env, caller: str
+) -> None:
+    _token, auth = CALLERS[caller]
+    services = _degraded_services(env.db)
+    agt_101_only = {
+        c["chunk_id"]
+        for c in scn.build().chunks
+        if c["tenant_id"] == scn.TENANT_A and c["agent_ids"] == ["agt_101"]
+    }
+    tenant_a_ids = {c["contact_id"] for c in scn.build().contacts if c["tenant_id"] == scn.TENANT_A}
+    tenant_a_ids |= {c["chunk_id"] for c in scn.build().chunks if c["tenant_id"] == scn.TENANT_A}
+    for query in DEGRADED_QUERIES:
+        run = await services.search.run(auth, query, "hybrid")
+        response = run.response
+        assert response.degraded is True, query
+        assert run.trace["location_source"] == "gazetteer_fallback", query
+        trace_filter = run.trace["filter"]
+        assert isinstance(trace_filter, dict)
+        assert trace_filter["property"]["features"], query
+        body = response.model_dump(mode="json")
+        _assert_in_scope(auth, body)
+        result_ids = {r["contact_id"] for r in body["results"]}
+        chunk_ids = set(_evidence_ids(body)) | set(_lead_ids(body))
+        assert _evidence_ids(body), (caller, query)  # the chunk lookup ran and found evidence
+        if caller == "restricted_a" and query == DEGRADED_QUERIES[0]:
+            assert scn.PRIYA not in result_ids
+            assert scn.CROSS_VISIBILITY_CHUNK not in chunk_ids
+            assert not chunk_ids & agt_101_only
+        if caller == "lead_b":
+            assert not (result_ids | chunk_ids) & tenant_a_ids
+
+
+async def test_s04_ac78_restricted_store_call_never_returns_other_agents(env: Env) -> None:
+    match = Gazetteer.from_entries(scn.gazetteer_entries()).lookup("Lakeview Drive")
+    assert match is not None
+    plan = location_filter(match)
+    assert plan is not None
+    got = await env.store.chunks_at_place(scope_from_auth(scn.RESTRICTED_A), plan.vector)
+    assert {c.chunk_id for c in got} == {
+        scn.WEAK_CHUNK,
+        scn.CROSS_VISIBILITY_CHUNK,
+        scn.SAM_A_CHUNK,
+    }

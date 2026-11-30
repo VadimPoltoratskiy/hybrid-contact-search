@@ -5,7 +5,15 @@ import typing
 
 from contact_search import ports
 from contact_search.domain import geohash
-from contact_search.domain.models import LexicalQuery, LocationFilter, SecurityScope, VectorQuery
+from contact_search.domain.filters import location_filter
+from contact_search.domain.models import (
+    GeoMatch,
+    LexicalQuery,
+    LocationFilter,
+    PlaceChunk,
+    SecurityScope,
+    VectorQuery,
+)
 from contact_search.domain.security import scope_from_auth
 from tests.fakes.search import scenario as scn
 from tests.fakes.search.geocoder import FakeGeocoder
@@ -124,3 +132,76 @@ async def test_s04_ac63_fake_coarse_only_query_matches_place() -> None:
     )
     assert named[0].contact_id == scn.DANA
     assert named[0].score == 2.0
+
+
+def _lakeview_cells() -> LocationFilter:
+    entry = next(e for e in scn.gazetteer_entries() if e["name"] == "Lakeview Drive")
+    match = GeoMatch(
+        place_id=entry["place_id"],
+        kind=entry["kind"],
+        name=entry["name"],
+        precision=entry["precision"],
+        lat=entry["lat"],
+        lng=entry["lng"],
+        zip=entry["zip"],
+        city=entry["city"],
+        neighbourhood=entry["neighbourhood"],
+        geohash6=geohash.encode(entry["lat"], entry["lng"], 6),
+        geohash5=geohash.encode(entry["lat"], entry["lng"], 5),
+    )
+    plan = location_filter(match)
+    assert plan is not None
+    assert plan.vector.field == "geohash6"
+    return plan.vector
+
+
+async def test_s04_ac71_fake_chunks_at_place_filters_scope_and_place() -> None:
+    store = InMemorySearchStore.from_scenario()
+    cells = _lakeview_cells()
+    assert len(cells.values) == 9
+    lead_a = await store.chunks_at_place(scope_from_auth(scn.LEAD_A), cells)
+    expected_a = {
+        cid
+        for cid, doc in store.chunks.items()
+        if doc["tenant_id"] == scn.TENANT_A and doc["geohash6"] in cells.values
+    }
+    assert len(expected_a) == 14
+    assert {c.chunk_id for c in lead_a} == expected_a
+    assert scn.TWO_CELLS_AWAY_CHUNK not in expected_a
+    restricted = await store.chunks_at_place(scope_from_auth(scn.RESTRICTED_A), cells)
+    assert {c.chunk_id for c in restricted} == {
+        scn.WEAK_CHUNK,
+        scn.CROSS_VISIBILITY_CHUNK,
+        scn.SAM_A_CHUNK,
+    }
+    lead_b = await store.chunks_at_place(scope_from_auth(scn.LEAD_B), cells)
+    assert {c.chunk_id for c in lead_b} == {scn.SAM_B_CHUNK, scn.NORA_CHUNK}
+    by_zip = await store.chunks_at_place(
+        scope_from_auth(scn.LEAD_A), LocationFilter(field="zip", values=("78734",))
+    )
+    assert len(by_zip) == 15
+    assert scn.FAR_CHUNK not in {c.chunk_id for c in by_zip}
+    for chunk in [*lead_a, *restricted, *lead_b, *by_zip]:
+        assert type(chunk) is PlaceChunk
+        doc = store.chunks[chunk.chunk_id]
+        assert chunk.features == tuple(doc["features"])
+        assert chunk.property_type == doc["property_type"]
+        assert chunk.intent == doc["intent"]
+    assert [c.chunk_id for c in lead_a] == sorted(c.chunk_id for c in lead_a)
+    # Copies, never the stored dicts.
+    store.chunks[scn.SAM_A_CHUNK]["features"].append("garage")
+    assert next(c for c in restricted if c.chunk_id == scn.SAM_A_CHUNK).features == ("pool",)
+
+
+async def test_s04_ac78_fake_chunk_query_never_crosses_scope() -> None:
+    store = InMemorySearchStore.from_scenario()
+    cells = _lakeview_cells()
+    assert await store.chunks_at_place(scope_from_auth(scn.EMPTY_A), cells) == []
+    tenant_a_only = LocationFilter(field="geohash6", values=(scn.TWO_CELLS_AWAY_G6,))
+    lead_b = scope_from_auth(scn.LEAD_B)
+    assert await store.chunks_at_place(lead_b, tenant_a_only) == []
+    calls = store.calls_to("chunks_at_place")
+    assert [(c.scope, c.arg) for c in calls] == [
+        (scope_from_auth(scn.EMPTY_A), cells),
+        (lead_b, tenant_a_only),
+    ]

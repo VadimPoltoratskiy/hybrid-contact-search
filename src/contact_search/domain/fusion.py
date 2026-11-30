@@ -22,6 +22,13 @@ A degraded hybrid search with a gazetteer place (S04-AC-64, ADR-014) fuses the p
 baseline with the place query's list, which is a set (every member at rank 1, as S04-AC-48),
 with no semantic list. ``fuse_degraded_place`` reports ``lexical_rank`` as each result's 1-based
 position in the fused order (S04-Q28) and never a ``semantic_rank``.
+
+When that degraded query carries rule-derived content, the place chunk lookup replaces the place
+query (S04-AC-73..S04-AC-75, ADR-015). Its chunks are ordered by the number of derived content
+members they match (desc), then ``event_date`` (desc), then ``chunk_id``, and cut to 50; there
+is no tier. They are grouped with the D5 link rule, contacts ranked by their first qualifying
+chunk, and ``fuse_degraded_chunks`` fuses the positional baseline with that positional
+chunk-contact list (``lexical_rank`` = fused position, no ``semantic_rank``).
 """
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -29,10 +36,12 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from contact_search.domain.models import (
+    ChunkView,
     EvidencePassage,
     LexicalHit,
     LexicalQuery,
     ParsedQuery,
+    PlaceChunk,
     VectorHit,
 )
 
@@ -266,11 +275,14 @@ def fuse_degraded_place(
     ]
 
 
-def _passage(tiered: TieredHit) -> EvidencePassage:
-    hit = tiered.hit
+def _passage_of(chunk: ChunkView) -> EvidencePassage:
     return EvidencePassage(
-        chunk_id=hit.chunk_id, text=hit.text, source=hit.source, event_date=hit.event_date
+        chunk_id=chunk.chunk_id, text=chunk.text, source=chunk.source, event_date=chunk.event_date
     )
+
+
+def _passage(tiered: TieredHit) -> EvidencePassage:
+    return _passage_of(tiered.hit)
 
 
 def top_evidence(chunks: Sequence[TieredHit]) -> tuple[EvidencePassage, ...]:
@@ -286,3 +298,132 @@ def possible_new_leads(grouping: Grouping) -> tuple[EvidencePassage, ...]:
     """
     ordered = sorted(grouping.lead_candidates, key=_tier_order)
     return tuple(_passage(h) for h in ordered[:LEAD_CAP])
+
+
+# ---------------------------------------------------------------- degraded place chunks (ADR-015)
+
+
+@dataclass(frozen=True)
+class PlaceContactGroup:
+    contact_id: str
+    first_position: int  # index of the contact's first qualifying chunk in the ordered input
+    chunks: tuple[PlaceChunk, ...]  # qualifying chunks, in input order
+
+
+@dataclass(frozen=True)
+class PlaceGrouping:
+    contacts: Mapping[str, PlaceContactGroup]
+    lead_candidates: tuple[PlaceChunk, ...]
+
+
+def content_match_count(chunk: PlaceChunk, content: ParsedQuery) -> int:
+    """How many derived content members the chunk matches (S04-AC-73).
+
+    One per derived feature in ``chunk.features`` (each derived feature counted once), one for
+    an equal non-null type, one for an equal non-null intent, and one when the timeframe is set
+    and ``start <= event_date <= end``.
+    """
+    stored = set(chunk.features)
+    count = sum(1 for feature in dict.fromkeys(content.property.features) if feature in stored)
+    if content.property.type is not None and chunk.property_type == content.property.type:
+        count += 1
+    if content.intent is not None and chunk.intent == content.intent:
+        count += 1
+    window = content.timeframe
+    if window is not None and window.start <= chunk.event_date <= window.end:
+        count += 1
+    return count
+
+
+def order_place_chunks(
+    chunks: Sequence[PlaceChunk], content: ParsedQuery, *, limit: int
+) -> tuple[PlaceChunk, ...]:
+    """De-duplicate by ``chunk_id`` (first wins), order by ``(match count desc, event_date desc,
+    chunk_id asc)`` and cut to ``limit`` after ordering (S04-AC-73). No tier (ADR-015)."""
+    unique: dict[str, PlaceChunk] = {}
+    for chunk in chunks:
+        unique.setdefault(chunk.chunk_id, chunk)
+    ordered = sorted(
+        unique.values(),
+        key=lambda c: (-content_match_count(c, content), -c.event_date.toordinal(), c.chunk_id),
+    )
+    return tuple(ordered[:limit])
+
+
+def group_place_chunks(ordered: Sequence[PlaceChunk], *, link_min: float) -> PlaceGrouping:
+    """Group ordered place chunks into contacts with the D5 link rule (S04-AC-74).
+
+    Walks ``ordered`` in input order. A chunk's qualifying contacts are its links at or above
+    ``link_min``; a chunk with none is a lead candidate. A contact's ``first_position`` is the
+    index of its first qualifying chunk, and its chunks keep input order.
+    """
+    first: dict[str, int] = {}
+    per_contact: dict[str, list[PlaceChunk]] = {}
+    leads: list[PlaceChunk] = []
+    for position, chunk in enumerate(ordered):
+        qualifying = sorted(
+            {link.contact_id for link in chunk.links if link.confidence >= link_min}
+        )
+        if not qualifying:
+            leads.append(chunk)
+            continue
+        for contact_id in qualifying:
+            first.setdefault(contact_id, position)
+            per_contact.setdefault(contact_id, []).append(chunk)
+    contacts = {
+        cid: PlaceContactGroup(contact_id=cid, first_position=first[cid], chunks=tuple(chunks))
+        for cid, chunks in sorted(per_contact.items())
+    }
+    return PlaceGrouping(contacts=contacts, lead_candidates=tuple(leads))
+
+
+def place_contact_ranking(grouping: PlaceGrouping, hydrated_ids: Iterable[str]) -> list[str]:
+    """Hydrated contacts only (S04-AC-6), by ``(first_position, contact_id)`` (S04-AC-74)."""
+    hydrated = set(hydrated_ids)
+    groups = [g for cid, g in grouping.contacts.items() if cid in hydrated]
+    return [g.contact_id for g in sorted(groups, key=lambda g: (g.first_position, g.contact_id))]
+
+
+def place_evidence(group: PlaceContactGroup) -> tuple[EvidencePassage, ...]:
+    """The contact's first 3 qualifying chunks in S04-AC-73 order (S04-AC-74)."""
+    return tuple(_passage_of(c) for c in group.chunks[:EVIDENCE_CAP])
+
+
+def place_leads(grouping: PlaceGrouping) -> tuple[EvidencePassage, ...]:
+    """The first 5 lead candidates in S04-AC-73 order; a lead names no contact (S04-AC-74)."""
+    return tuple(_passage_of(c) for c in grouping.lead_candidates[:LEAD_CAP])
+
+
+def fuse_degraded_chunks(
+    baseline: Sequence[str],
+    chunk_contacts: Sequence[str],
+    *,
+    k: int,
+    limit: int = RESULT_CAP,
+) -> list[FusedEntry]:
+    """The degraded response with a chunk-contact list (S04-AC-75, ADR-015). Raw floats.
+
+    Score: ``1 / (k + baseline rank)`` plus ``1 / (k + chunk rank)`` for the lists a contact is
+    in (both positional, 1-based). Candidates are the union, sorted by ``(-score, contact_id)``
+    and cut to ``limit``; ``lexical_rank`` is the 1-based fused position and ``semantic_rank``
+    is always ``None``.
+    """
+    base_rank = {cid: i for i, cid in enumerate(baseline, start=1)}
+    chunk_rank: dict[str, int] = {}
+    for i, cid in enumerate(chunk_contacts, start=1):
+        chunk_rank.setdefault(cid, i)
+    scored: list[tuple[float, str]] = []
+    for cid in sorted(set(base_rank) | set(chunk_rank)):
+        score = 0.0
+        br = base_rank.get(cid)
+        if br is not None:
+            score += 1 / (k + br)
+        cr = chunk_rank.get(cid)
+        if cr is not None:
+            score += 1 / (k + cr)
+        scored.append((score, cid))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    return [
+        FusedEntry(contact_id=cid, score=score, lexical_rank=pos, semantic_rank=None)
+        for pos, (score, cid) in enumerate(scored[:limit], start=1)
+    ]

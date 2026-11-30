@@ -20,7 +20,11 @@ from pymongo.operations import SearchIndexModel
 
 from contact_search.adapters.fake_models import hashing_embed
 from contact_search.adapters.mongo import indexes
-from contact_search.adapters.mongo.client import create_client, wait_until_searchable
+from contact_search.adapters.mongo.client import (
+    create_client,
+    ensure_collection,
+    wait_until_searchable,
+)
 from contact_search.adapters.mongo.indexes import (
     MANAGED_COLLECTIONS,
     SECONDARY_INDEXES,
@@ -34,6 +38,11 @@ from contact_search.adapters.mongo.indexes import (
     wait_for_search_service,
     wait_ready,
 )
+from contact_search.adapters.mongo.pipelines import place_chunk_filter
+from contact_search.domain import geohash
+from contact_search.domain.models import LocationFilter, SecurityScope
+from contact_search.domain.security import scope_from_auth
+from tests.fakes.search import scenario as scn
 
 pytestmark = pytest.mark.integration
 
@@ -419,3 +428,181 @@ async def test_s03_ac9_probe_is_read_only(env: Env) -> None:
     await wait_for_search_service(env.db)
     assert not set(env.recorder.names()) & WRITE_COMMANDS
     assert "aggregate" in env.recorder.names()
+
+
+# ---------------------------------------------------------------- S03-AC-26, S03-AC-27
+
+PLACE_INDEXES = {
+    "tenant_geohash6": [("tenant_id", 1), ("geohash6", 1)],
+    "tenant_geohash5": [("tenant_id", 1), ("geohash5", 1)],
+    "tenant_zip": [("tenant_id", 1), ("zip", 1)],
+    "tenant_city": [("tenant_id", 1), ("city", 1)],
+}
+PREVIOUS_CHUNK_INDEXES = {"_id_", "chunk_id_unique", "doc_id_ordinal"}
+
+
+async def _all_index_info(db: AsyncDatabase[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {coll: dict(await db[coll].index_information()) for coll in MANAGED_COLLECTIONS}
+
+
+async def _chunk_docs(db: AsyncDatabase[dict[str, Any]]) -> list[dict[str, Any]]:
+    return await db["contact_chunks"].find({}, sort=[("chunk_id", 1)]).to_list()
+
+
+async def test_s03_ac26_apply_adds_place_indexes_on_existing_db(env: Env) -> None:
+    # A database created before S03-AC-26: collections exist with only the previous indexes.
+    await ensure_collection(env.db, "contacts")
+    await ensure_collection(env.db, "contact_chunks")
+    await env.db["contacts"].create_indexes(list(SECONDARY_INDEXES["contacts"]))
+    await env.db["contact_chunks"].create_index(
+        [("chunk_id", 1)], name="chunk_id_unique", unique=True
+    )
+    await env.db["contact_chunks"].create_index(
+        [("doc_id", 1), ("ordinal", 1)], name="doc_id_ordinal"
+    )
+    await env.db["contact_chunks"].insert_many(copy.deepcopy(scn.build().chunks[:3]))
+    assert set(await env.db["contact_chunks"].index_information()) == PREVIOUS_CHUNK_INDEXES
+    docs_before = await _chunk_docs(env.db)
+
+    result = await _apply(env)
+    assert result == [
+        ("contacts", "contacts_search", "created"),
+        ("contact_chunks", "contact_chunks_vec", "created"),
+    ]
+    info = await env.db["contact_chunks"].index_information()
+    assert set(info) == PREVIOUS_CHUNK_INDEXES | set(PLACE_INDEXES)
+    for name, key in PLACE_INDEXES.items():
+        assert info[name]["key"] == key, name
+    assert await env.db["contact_chunks"].count_documents({}) == 3
+    assert await _chunk_docs(env.db) == docs_before
+    search_def = (await _listed(env.db, "contacts", "contacts_search"))["latestDefinition"]
+
+    before = await _all_index_info(env.db)
+    env.recorder.clear()
+    again = await _apply(env)
+    assert [r[2] for r in again] == ["unchanged", "unchanged"]
+    assert await _all_index_info(env.db) == before
+    resent = {
+        spec["name"]
+        for name, _db, cmd in env.recorder.events
+        if name == "createIndexes" and cmd.get(name) == "contact_chunks"
+        for spec in cmd["indexes"]
+    }
+    assert not resent & set(PLACE_INDEXES)  # existing key patterns are not sent again
+    assert await _chunk_docs(env.db) == docs_before
+    after_def = (await _listed(env.db, "contacts", "contacts_search"))["latestDefinition"]
+    assert after_def == search_def
+
+
+async def test_s03_ac26_same_key_other_name_left_unchanged(env: Env) -> None:
+    await ensure_collection(env.db, "contact_chunks")
+    await env.db["contact_chunks"].create_index(
+        [("tenant_id", 1), ("geohash6", 1)], name="my_place_idx"
+    )
+    await _apply(env)
+    info = await env.db["contact_chunks"].index_information()
+    assert "my_place_idx" in info
+    assert "tenant_geohash6" not in info
+    same_key = [n for n, spec in info.items() if spec["key"] == PLACE_INDEXES["tenant_geohash6"]]
+    assert same_key == ["my_place_idx"]
+    for name in ("tenant_geohash5", "tenant_zip", "tenant_city"):
+        assert info[name]["key"] == PLACE_INDEXES[name], name
+
+
+def _plan_stages(plan: object) -> list[tuple[str, str | None]]:
+    """Every ``(stage, indexName)`` in an explain plan tree (walks every nested dict/list)."""
+    out: list[tuple[str, str | None]] = []
+    if isinstance(plan, dict):
+        if isinstance(plan.get("stage"), str):
+            out.append((plan["stage"], plan.get("indexName")))
+        for value in plan.values():
+            out.extend(_plan_stages(value))
+    elif isinstance(plan, list):
+        for item in plan:
+            out.extend(_plan_stages(item))
+    return out
+
+
+def _extra_chunk(
+    chunk_id: str, tenant: str, agent: str, point: tuple[float, float], **kw: Any
+) -> dict[str, Any]:
+    g6 = geohash.encode(point[0], point[1], 6)
+    return {
+        "chunk_id": chunk_id,
+        "doc_id": chunk_id.rsplit(":", 1)[0],
+        "ordinal": 0,
+        "tenant_id": tenant,
+        "agent_ids": [agent],
+        "links": [],
+        "contact_ids": [],
+        "source": "showing_notes",
+        "event_date": datetime(2026, 4, 1, tzinfo=UTC),
+        "text": "elsewhere",
+        "zip": kw.get("zip", "40712"),
+        "city": kw.get("city", "Harrow Bay"),
+        "geohash5": g6[:5],
+        "geohash6": g6,
+        "features": [],
+        "embedding": hashing_embed("elsewhere", 512),
+        "embedding_model": "hashing-v1@512",
+    }
+
+
+async def test_s03_ac27_place_query_uses_index_and_scope(env: Env) -> None:
+    scenario_chunks = copy.deepcopy(scn.build().chunks)
+    # Chunks of both tenants elsewhere, so every place condition is selective.
+    elsewhere = [
+        _extra_chunk(f"showing_notes:{9000 + i}:0", tenant, agent, (47.6 + i * 0.05, -122.3))
+        for i, (tenant, agent) in enumerate(
+            [(scn.TENANT_A, "agt_101"), (scn.TENANT_A, "agt_102"), (scn.TENANT_B, "agt_201")] * 4
+        )
+    ]
+    await ensure_collections(env.db)
+    await env.db["contact_chunks"].insert_many([*scenario_chunks, *elsewhere])
+    all_docs = [*scn.build().chunks, *elsewhere]
+
+    street_g6 = scn.STREET_G6
+    cells6 = tuple(sorted(set(geohash.cell_and_neighbours(street_g6))))
+    cells5 = tuple(sorted(set(geohash.cell_and_neighbours(street_g6[:5]))))
+    places = {
+        "tenant_geohash6": LocationFilter(field="geohash6", values=cells6),
+        "tenant_geohash5": LocationFilter(field="geohash5", values=cells5),
+        "tenant_zip": LocationFilter(field="zip", values=("78734",)),
+        "tenant_city": LocationFilter(field="city", values=("Austin",)),
+    }
+    scopes: list[SecurityScope] = [
+        scope_from_auth(scn.LEAD_A),
+        scope_from_auth(scn.RESTRICTED_A),
+        scope_from_auth(scn.LEAD_B),
+    ]
+    coll = env.db["contact_chunks"]
+    for index_name, place in places.items():
+        for scope in scopes:
+            flt = place_chunk_filter(scope, place)
+            explained = await coll.find(flt).explain()
+            stages = _plan_stages(explained["queryPlanner"]["winningPlan"])
+            assert ("IXSCAN", index_name) in stages, (index_name, stages)
+            assert all(stage != "COLLSCAN" for stage, _ in stages), stages
+            found = {d["chunk_id"] for d in await coll.find(flt).to_list()}
+            expected = {
+                d["chunk_id"]
+                for d in all_docs
+                if d["tenant_id"] == scope.tenant_id
+                and set(d["agent_ids"]) & set(scope.visible_agent_ids)
+                and d.get(place.field) in place.values
+            }
+            assert found == expected, (index_name, scope)
+            assert expected, (index_name, scope)
+
+    # A chunk written moments ago is returned at once: no search index, no visibility wait.
+    fresh = _extra_chunk(
+        "showing_notes:9999:0", scn.TENANT_A, "agt_101", scn.STREET_POINT, zip="78734",
+        city="Austin",
+    )  # fmt: skip
+    await coll.insert_one(copy.deepcopy(fresh))
+    lead_a = scope_from_auth(scn.LEAD_A)
+    ids = {
+        d["chunk_id"]
+        for d in await coll.find(place_chunk_filter(lead_a, places["tenant_geohash6"])).to_list()
+    }
+    assert "showing_notes:9999:0" in ids

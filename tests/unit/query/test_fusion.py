@@ -19,11 +19,18 @@ from contact_search.domain.fusion import (
     LexicalFusion,
     TieredHit,
     choose_lexical_fusion,
+    content_match_count,
+    fuse_degraded_chunks,
     fuse_degraded_place,
     group_chunks,
+    group_place_chunks,
     has_content_beyond_place,
     is_place_only_lexical,
     lexical_ranking,
+    order_place_chunks,
+    place_contact_ranking,
+    place_evidence,
+    place_leads,
     possible_new_leads,
     rrf,
     semantic_ranking,
@@ -39,6 +46,7 @@ from contact_search.domain.models import (
     LocationFilter,
     ParsedProperty,
     ParsedQuery,
+    PlaceChunk,
     VectorHit,
 )
 
@@ -511,3 +519,138 @@ def test_s04_ac64_empty_place_equals_positional_baseline() -> None:
         (e.contact_id, e.score, e.lexical_rank) for e in expected
     ]
     assert all(e.semantic_rank is None for e in fused)
+
+
+# ---------------------------------------------------------------- degraded place chunks (ADR-015)
+
+
+def _pc(
+    chunk_id: str,
+    *links: tuple[str, float],
+    day: date = date(2026, 4, 1),
+    features: tuple[str, ...] = (),
+    ptype: str | None = None,
+    intent: str | None = None,
+) -> PlaceChunk:
+    return PlaceChunk.model_validate(
+        {
+            "chunk_id": chunk_id,
+            "doc_id": chunk_id.rsplit(":", 1)[0],
+            "source": "showing_notes",
+            "event_date": day,
+            "text": f"text of {chunk_id}",
+            "links": [
+                {"contact_id": c, "confidence": conf, "method": "email"} for c, conf in links
+            ],
+            "features": features,
+            "property_type": ptype,
+            "intent": intent,
+        }
+    )
+
+
+CONTENT = ParsedQuery(
+    property=ParsedProperty(type="townhouse", features=("pool", "solar")),
+    intent="seller",
+    timeframe=DateRange(start=date(2026, 3, 1), end=date(2026, 5, 31)),
+)
+
+
+def test_s04_ac73_count_order_and_cap() -> None:
+    three = _pc("c:3:0", day=date(2025, 1, 1), features=("pool", "solar"), ptype="townhouse")
+    one = _pc("c:1:0", day=date(2024, 1, 1), intent="seller")
+    zero = _pc("c:0:0", day=date(2026, 6, 1))  # newest, just after the window
+    assert [content_match_count(c, CONTENT) for c in (three, one, zero)] == [3, 1, 0]
+    ordered = order_place_chunks([zero, one, three], CONTENT, limit=50)
+    assert [c.chunk_id for c in ordered] == ["c:3:0", "c:1:0", "c:0:0"]
+
+    # Equal counts: newest event_date first, then chunk_id.
+    old = _pc("a:1:0", day=date(2025, 1, 1))
+    new_b = _pc("b:1:0", day=date(2025, 6, 1))
+    new_a = _pc("a:2:0", day=date(2025, 6, 1))
+    assert [c.chunk_id for c in order_place_chunks([old, new_b, new_a], CONTENT, limit=50)] == [
+        "a:2:0",
+        "b:1:0",
+        "a:1:0",
+    ]
+
+    # Each content member adds 1; dates on the window bounds count.
+    outside = date(2025, 1, 1)
+    singles = [
+        _pc("s:1:0", day=outside, features=("pool",)),
+        _pc("s:2:0", day=outside, ptype="townhouse"),
+        _pc("s:3:0", day=outside, intent="seller"),
+        _pc("s:4:0", day=date(2026, 3, 1)),
+        _pc("s:5:0", day=date(2026, 5, 31)),
+    ]
+    assert [content_match_count(c, CONTENT) for c in singles] == [1, 1, 1, 1, 1]
+    assert content_match_count(_pc("s:6:0", day=date(2026, 6, 1)), CONTENT) == 0
+    # A derived feature counts once; other stored features and a null type/intent count 0.
+    dup = ParsedQuery(property=ParsedProperty(features=("pool", "pool")))
+    assert content_match_count(_pc("d:1:0", features=("pool", "garage")), dup) == 1
+    assert content_match_count(_pc("d:2:0"), ParsedQuery()) == 0
+
+    many = [_pc(f"m:{i:02d}:0", day=date(2026, 1, 1)) for i in range(60)]
+    capped = order_place_chunks(many, CONTENT, limit=50)
+    assert [c.chunk_id for c in capped] == [f"m:{i:02d}:0" for i in range(50)]
+
+    duplicated = order_place_chunks([three, three, one], CONTENT, limit=50)
+    assert [c.chunk_id for c in duplicated] == ["c:3:0", "c:1:0"]
+    # The cut comes after ordering.
+    assert order_place_chunks([zero, one, three], CONTENT, limit=1) == (three,)
+
+
+def test_s04_ac74_grouping_evidence_and_leads() -> None:
+    five = [_pc(f"a:{i}:0", ("A", 0.95)) for i in range(5)]
+    weak = _pc("w:1:0", ("W", 0.85))
+    unlinked = _pc("u:1:0")
+    shared = _pc("s:1:0", ("B", 1.0), ("C", 0.9))
+    extra_leads = [_pc(f"l:{i}:0") for i in range(5)]
+    ordered = [shared, *five, weak, unlinked, *extra_leads]
+    grouping = group_place_chunks(ordered, link_min=LINK_MIN)
+
+    assert grouping.contacts["A"].first_position == 1
+    assert [p.chunk_id for p in place_evidence(grouping.contacts["A"])] == [
+        "a:0:0",
+        "a:1:0",
+        "a:2:0",
+    ]
+    assert len(place_evidence(grouping.contacts["A"])) == EVIDENCE_CAP
+    assert [c.chunk_id for c in grouping.contacts["B"].chunks] == ["s:1:0"]
+    assert [c.chunk_id for c in grouping.contacts["C"].chunks] == ["s:1:0"]
+    assert "W" not in grouping.contacts
+    assert [c.chunk_id for c in grouping.lead_candidates] == [
+        "w:1:0",
+        "u:1:0",
+        *[f"l:{i}:0" for i in range(5)],
+    ]
+    leads = place_leads(grouping)
+    assert len(leads) == LEAD_CAP
+    assert [p.chunk_id for p in leads] == ["w:1:0", "u:1:0", "l:0:0", "l:1:0", "l:2:0"]
+    assert all(
+        set(type(p).model_fields) == {"chunk_id", "text", "source", "event_date"} for p in leads
+    )
+
+    # Ranking: hydrated only, by first qualifying chunk, ties by contact_id.
+    assert place_contact_ranking(grouping, ["A", "B", "C"]) == ["B", "C", "A"]
+    assert place_contact_ranking(grouping, ["C", "A"]) == ["C", "A"]
+    assert place_contact_ranking(grouping, []) == []
+
+
+def test_s04_ac75_degraded_chunk_fusion_worked_example() -> None:
+    fused = fuse_degraded_chunks(["A", "B"], ["C", "B"], k=60)
+    assert [e.contact_id for e in fused] == ["B", "A", "C"]
+    assert [e.score for e in fused] == [1 / 62 + 1 / 62, 1 / 61, 1 / 61]
+    assert [e.lexical_rank for e in fused] == [1, 2, 3]
+    assert all(e.semantic_rank is None for e in fused)
+
+    many = fuse_degraded_chunks([], [f"c{i:02d}" for i in range(30)], k=60)
+    assert len(many) == RESULT_CAP
+    assert [e.contact_id for e in many] == [f"c{i:02d}" for i in range(20)]
+
+    baseline = ["Z", "A", "M"]
+    only_base = fuse_degraded_chunks(baseline, [], k=60)
+    reference = rrf(baseline, [], k=60)
+    assert [(e.contact_id, e.score, e.lexical_rank) for e in only_base] == [
+        (e.contact_id, e.score, e.lexical_rank) for e in reference
+    ]

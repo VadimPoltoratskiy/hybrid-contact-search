@@ -23,6 +23,8 @@ from contact_search.domain.models import (
     GeoMatch,
     LexicalHit,
     LexicalQuery,
+    LocationFilter,
+    PlaceChunk,
     RunRecord,
     SearchEvent,
     SearchRecord,
@@ -108,7 +110,7 @@ class ContactDirectory(Protocol):
 
 
 class SearchStore(Protocol):
-    """Every method takes a required ``scope`` first, with no default (SEC-P2)."""
+    """Every method takes a required ``scope`` first, with no default (SEC-P2, S04-AC-78)."""
 
     async def lexical_search(
         self, scope: SecurityScope, query: LexicalQuery
@@ -123,6 +125,14 @@ class SearchStore(Protocol):
     async def fetch_chunks(
         self, scope: SecurityScope, chunk_ids: Sequence[str]
     ) -> list[ChunkView]: ...
+
+    async def chunks_at_place(
+        self, scope: SecurityScope, place: LocationFilter
+    ) -> list[PlaceChunk]:
+        """Every ``contact_chunks`` chunk in ``scope`` (tenant equality and agent membership
+        applied inside the query) whose ``place.field`` value is one of ``place.values``.
+        No search stage, no limit, any order (S04-AC-71, ADR-015). Raises ``StoreError``."""
+        ...
 
 
 class SearchLog(Protocol):

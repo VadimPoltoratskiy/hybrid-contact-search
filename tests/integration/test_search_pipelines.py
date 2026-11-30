@@ -21,7 +21,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 from contact_search.adapters.fake_models import HashingEmbedder, HeuristicChatModel, hashing_embed
 from contact_search.adapters.gazetteer import Gazetteer
-from contact_search.adapters.mongo.client import wait_until_searchable
+from contact_search.adapters.mongo.client import create_client, wait_until_searchable
 from contact_search.adapters.mongo.indexes import (
     MANAGED_SEARCH_INDEXES,
     apply_indexes,
@@ -470,3 +470,81 @@ async def test_s04_ac39_event_persisted_with_time(env: Env) -> None:
         ("click", scn.DANA, scn.NOW),
         ("open", scn.DANA, scn.NOW),
     ]
+
+
+# ---------------------------------------------------------------- S04-AC-71, S04-AC-72 (ADR-015)
+
+
+def _owned(scope: SecurityScope, chunk_id: str) -> bool:
+    tenant, agents = scn.chunk_owner(chunk_id)
+    return _visible(scope, tenant, list(agents))
+
+
+async def test_s04_ac71_chunks_at_place_on_atlas(env: Env) -> None:
+    plan = _street_plan()
+    cells = plan.vector
+    assert cells.field == "geohash6"
+    assert len(cells.values) == 9
+    stored = {c["chunk_id"]: c for c in env.scenario.chunks}
+    expected = {
+        LEAD_A: {
+            c["chunk_id"]
+            for c in env.scenario.chunks
+            if c["tenant_id"] == scn.TENANT_A and c["geohash6"] in cells.values
+        },
+        RESTRICTED_A: {scn.WEAK_CHUNK, scn.CROSS_VISIBILITY_CHUNK, scn.SAM_A_CHUNK},
+        LEAD_B: {scn.SAM_B_CHUNK, scn.NORA_CHUNK},
+    }
+    assert len(expected[LEAD_A]) == 14
+    for scope, ids in expected.items():
+        got = await env.store.chunks_at_place(scope, cells)
+        assert {c.chunk_id for c in got} == ids
+        for chunk in got:
+            assert stored[chunk.chunk_id]["geohash6"] in cells.values
+            assert _owned(scope, chunk.chunk_id)
+            assert chunk.features == tuple(stored[chunk.chunk_id]["features"])
+            assert chunk.property_type == stored[chunk.chunk_id]["property_type"]
+            assert chunk.intent == stored[chunk.chunk_id]["intent"]
+        assert scn.TWO_CELLS_AWAY_CHUNK not in {c.chunk_id for c in got}
+
+    for place, field in (
+        (LocationFilter(field="zip", values=("78734",)), "zip"),
+        (LocationFilter(field="city", values=("Austin",)), "city"),
+    ):
+        for scope in (LEAD_A, RESTRICTED_A, LEAD_B):
+            got = {c.chunk_id for c in await env.store.chunks_at_place(scope, place)}
+            assert got == _chunks_where(env, scope, **{field: place.values[0]}), (field, scope)
+    by_zip = await env.store.chunks_at_place(LEAD_A, LocationFilter(field="zip", values=("78734",)))
+    assert len(by_zip) == 15
+    assert scn.FAR_CHUNK not in {c.chunk_id for c in by_zip}
+
+
+async def test_s04_ac72_geohash5_cells_on_atlas(env: Env) -> None:
+    plan = _street_plan()
+    fine = {c.chunk_id for c in await env.store.chunks_at_place(LEAD_A, plan.vector)}
+    widened = LocationFilter(field="geohash5", values=plan.geohash5_cells)
+    wide = {c.chunk_id for c in await env.store.chunks_at_place(LEAD_A, widened)}
+    assert scn.TWO_CELLS_AWAY_CHUNK not in fine
+    assert scn.TWO_CELLS_AWAY_CHUNK in wide
+    assert wide == fine | {scn.TWO_CELLS_AWAY_CHUNK}
+
+
+async def test_s04_ac71_chunk_query_needs_no_search_index(
+    atlas_uri: str, atlas_db_name: Any
+) -> None:
+    client = create_client(atlas_uri)
+    try:
+        db: Db = client[atlas_db_name()]
+        await ensure_collections(db)  # no search index of either kind
+        await db["contact_chunks"].insert_many(copy.deepcopy(scn.build().chunks))
+        assert await (await db["contact_chunks"].list_search_indexes()).to_list() == []
+        plan = _street_plan()
+        got = await MongoSearchStore(db).chunks_at_place(LEAD_A, plan.vector)
+        assert len(got) == 14
+        assert {c.chunk_id for c in got} == {
+            c["chunk_id"]
+            for c in scn.build().chunks
+            if c["tenant_id"] == scn.TENANT_A and c["geohash6"] in plan.vector.values
+        }
+    finally:
+        await client.close()

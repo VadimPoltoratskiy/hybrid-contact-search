@@ -10,28 +10,37 @@ flag off, every degraded search and eval lexical mode. It never awaits ``ChatMod
 (SEC-P2); nothing parsed from the query or the model output can change it (S04-AC-7).
 
 A degraded hybrid search (AC-9, S04-AC-63..S04-AC-68, ADR-014) uses no parse output: it scans
-the normalised query for a gazetteer place in a fresh ``search_timeout_ms`` window and, with a
-place, runs one scoped place lexical query next to the unchanged baseline and fuses the two with
-``fuse_degraded_place``. No place, or a failed place query, gives exactly the baseline. No model,
-embedding or vector call is made there.
+the normalised query for a gazetteer place in a fresh ``search_timeout_ms`` window. With a place
+and content derived from the query text by the vocabulary rules alone (S04-AC-69, S04-AC-70), it
+runs the scoped place chunk lookup next to the unchanged baseline and fuses the two with
+``fuse_degraded_chunks``; chunk contacts carry evidence and unlinked chunks become leads
+(S04-AC-71..S04-AC-75, S04-AC-79, ADR-015). A failed lookup falls back to the place lexical query
+(S04-AC-76). A place with no derived content runs one scoped place lexical query next to the
+baseline and fuses the two with ``fuse_degraded_place``. No place, or a failed place query,
+gives exactly the baseline. No model, embedding or vector call is made there, and nothing of this
+runs off the degraded hybrid path (S04-AC-77).
 """
 
 import asyncio
 import logging
 import secrets
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Final, Literal
 
 from contact_search.domain.contracts import QueryClass
-from contact_search.domain.filters import LocationPlan
+from contact_search.domain.filters import LocationPlan, derive_rule_content
 from contact_search.domain.fusion import (
     FusedEntry,
     LexicalFusion,
     choose_lexical_fusion,
+    fuse_degraded_chunks,
     fuse_degraded_place,
+    has_content_beyond_place,
     lexical_ranking,
+    place_evidence,
+    place_leads,
     possible_new_leads,
     rrf,
     semantic_ranking,
@@ -53,6 +62,7 @@ from contact_search.domain.normalize import normalize_email, normalize_phone
 from contact_search.domain.router import classify, normalize_query
 from contact_search.domain.security import scope_as_dict, scope_from_auth, scope_is_empty
 from contact_search.ports import ChatModel, Embedder, Geocoder, SearchLog, SearchStore
+from contact_search.query.degraded import ChunkLookup, chunk_lookup
 from contact_search.query.parse_cache import ParseCache
 from contact_search.query.semantic import (
     LEXICAL_LIMIT,
@@ -349,13 +359,16 @@ class SearchService:
         )
 
     async def _degraded(self, scope: SecurityScope, normalized: str, search_id: str) -> _Run:
-        """The degraded hybrid response (AC-9, S04-AC-34, S04-AC-63..S04-AC-68, ADR-014).
+        """The degraded hybrid response (AC-9, S04-AC-34, S04-AC-63..S04-AC-79, ADR-014, ADR-015).
 
-        Reached only from ``_hybrid`` after the cause was logged; no field of the parse output
-        or the abandoned plan is read (SEC-P3). The scan and the place query share one fresh
-        ``search_timeout_ms`` window; the baseline call stays unbounded as on every other path.
+        Reached only from ``_hybrid`` after the cause was logged; no field of the parse output,
+        the abandoned plan or the parse cache is read (SEC-P3). The content comes from the
+        normalised text by the vocabulary rules alone. The scan and the side query (chunk lookup
+        or place query) share one fresh ``search_timeout_ms`` window; the baseline call stays
+        unbounded as on every other path.
         """
-        window = asyncio.get_running_loop().time() + self._settings.search_timeout_ms / 1000
+        loop = asyncio.get_running_loop()
+        window = loop.time() + self._settings.search_timeout_ms / 1000
         location = None
         try:
             async with asyncio.timeout_at(window):
@@ -365,15 +378,73 @@ class SearchService:
         if location is None:
             return await self._degraded_baseline(scope, normalized, search_id)
 
-        place_task = asyncio.create_task(self._place_hits(scope, location, deadline=window))
+        content = derive_rule_content(normalized, today=self._today)
+        if not has_content_beyond_place(content):  # S04-AC-63 unchanged (S04-AC-70)
+            place_task = asyncio.create_task(self._place_hits(scope, location, deadline=window))
+            base_hits = await self._degraded_base_hits(scope, normalized, place_task)
+            return await self._place_response(
+                scope, normalized, search_id, location, base_hits, place_task
+            )
+
+        lookup_task = asyncio.create_task(
+            self._chunk_lookup(scope, location, content, deadline=window)
+        )
+        base_hits = await self._degraded_base_hits(scope, normalized, lookup_task)
         try:
-            base_hits = await self._store.lexical_search(scope, baseline_query(normalized))
-        except BaseException:  # a baseline StoreError is a 503 (S04-AC-37)
-            place_task.cancel()
-            await asyncio.gather(place_task, return_exceptions=True)
+            lookup = await lookup_task
+        except Exception as exc:  # store error, unmappable document or the bound (S04-AC-76)
+            log_event(
+                logging.WARNING,
+                "degraded_chunk_lookup_failed",
+                search_id=search_id,
+                cause="timeout" if isinstance(exc, TimeoutError) else "error",
+                error_type=type(exc).__name__,
+            )
+            fallback = loop.time() + self._settings.search_timeout_ms / 1000
+            return await self._place_response(
+                scope,
+                normalized,
+                search_id,
+                location,
+                base_hits,
+                self._place_hits(scope, location, deadline=fallback),
+            )
+        response = self._chunk_response(lookup, base_hits, search_id)
+        return _Run(
+            response=response,
+            scope=scope,
+            normalized=normalized,
+            filter=_filter_trace(content, lookup.place),
+            location_source="gazetteer_fallback",
+        )
+
+    async def _degraded_base_hits(
+        self, scope: SecurityScope, normalized: str, side: asyncio.Task[Any]
+    ) -> list[LexicalHit]:
+        """The unchanged baseline call next to ``side``.
+
+        A baseline exception cancels and gathers ``side`` and propagates (S04-AC-37: a 503).
+        """
+        try:
+            return await self._store.lexical_search(scope, baseline_query(normalized))
+        except BaseException:
+            side.cancel()
+            await asyncio.gather(side, return_exceptions=True)
             raise
+
+    async def _place_response(
+        self,
+        scope: SecurityScope,
+        normalized: str,
+        search_id: str,
+        location: LocationPlan,
+        base_hits: list[LexicalHit],
+        place_call: Awaitable[list[LexicalHit]],
+    ) -> _Run:
+        """Baseline plus the place set (S04-AC-64), or the baseline alone when the place query
+        fails (S04-AC-65). Shared by the no-content path and the S04-AC-76 fallback."""
         try:
-            place_hits = await place_task
+            place_hits = await place_call
         except Exception as exc:  # a store error or the bound: baseline only (S04-AC-65)
             self._place_unavailable(search_id, "place_query", exc)
             fused = rrf(lexical_ranking(base_hits), [], k=self._settings.rrf_k)
@@ -399,6 +470,65 @@ class SearchService:
             normalized=normalized,
             filter=_filter_trace(ParsedQuery(), location.vector),
             location_source="gazetteer_fallback",
+        )
+
+    async def _chunk_lookup(
+        self,
+        scope: SecurityScope,
+        location: LocationPlan,
+        content: ParsedQuery,
+        *,
+        deadline: float,
+    ) -> ChunkLookup:
+        """The place chunk lookup (S04-AC-71..S04-AC-74), abandoned at ``deadline``.
+
+        Created only when this task runs, so a task cancelled before it starts leaves no
+        un-awaited coroutine behind.
+        """
+        lookup = chunk_lookup(
+            self._store,
+            scope,
+            location,
+            content,
+            link_min=self._settings.link_confidence_min,
+        )
+        return await call_until(lookup, deadline=deadline)
+
+    def _chunk_response(
+        self, lookup: ChunkLookup, base_hits: list[LexicalHit], search_id: str
+    ) -> SearchResponse:
+        """Baseline fused with the chunk-contact list (S04-AC-74, S04-AC-75, S04-Q31)."""
+        names: dict[str, str] = {}
+        for hit in base_hits:
+            names.setdefault(hit.contact_id, _full_name(hit.first_name, hit.last_name))
+        for ref in lookup.hydrated:
+            names.setdefault(ref.contact_id, _full_name(ref.first_name, ref.last_name))
+        chunk_contacts = set(lookup.ranking)
+        fused = fuse_degraded_chunks(
+            lexical_ranking(base_hits), lookup.ranking, k=self._settings.rrf_k
+        )
+        results = tuple(
+            SearchResult(
+                contact_id=e.contact_id,
+                name=names[e.contact_id],
+                score=e.score,
+                lexical_rank=e.lexical_rank,
+                semantic_rank=None,
+                evidence=(
+                    place_evidence(lookup.grouping.contacts[e.contact_id])
+                    if e.contact_id in chunk_contacts
+                    else ()
+                ),
+            )
+            for e in fused
+        )
+        return SearchResponse(
+            search_id=search_id,
+            query_class="descriptive",
+            degraded=True,
+            relaxations=(),
+            results=results,
+            possible_new_leads=place_leads(lookup.grouping),
         )
 
     async def _place_hits(

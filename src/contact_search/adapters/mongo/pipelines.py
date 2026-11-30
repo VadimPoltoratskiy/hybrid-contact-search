@@ -8,6 +8,9 @@ The scope always sits inside the search stage: ``compound.filter`` for ``$search
 ``$vectorSearch.filter`` ``$and`` (S04-AC-5). No ``$match`` follows either stage. Callers fail
 closed on an empty ``visible_agent_ids`` before building anything, because an empty ``in`` list
 is a server error on atlas-local (INSIGHTS foundation).
+
+The degraded place chunk query (S04-AC-71, ADR-015) is plain MQL on ``contact_chunks``, with the
+scope in the same filter document as the place condition.
 """
 
 from collections.abc import Sequence
@@ -48,6 +51,13 @@ CHUNK_PROJECTION: Final[dict[str, int]] = {
     "event_date": 1,
     "text": 1,
     "links": 1,
+}
+# Every ``PlaceChunk`` field (so every ``ChunkView`` field), never ``embedding``.
+PLACE_CHUNK_PROJECTION: Final[dict[str, int]] = {
+    **CHUNK_PROJECTION,
+    "property_type": 1,
+    "features": 1,
+    "intent": 1,
 }
 
 
@@ -226,4 +236,19 @@ def chunk_fetch_filter(scope: SecurityScope, ids: Sequence[str]) -> Stage:
         "chunk_id": {"$in": _ids(ids)},
         "tenant_id": scope.tenant_id,
         "agent_ids": {"$in": _agents(scope)},
+    }
+
+
+def place_chunk_filter(scope: SecurityScope, place: LocationFilter) -> Stage:
+    """Every chunk in the scope at the place (S04-AC-71, S04-AC-78, S03-AC-27).
+
+    Use with ``PLACE_CHUNK_PROJECTION``. Tenant equality, agent membership and the place
+    condition (``$in`` on the geohash cells, ``$eq`` for one zip or city) sit in one filter
+    document. The (``tenant_id``, place) secondary index serves it; the agent condition is
+    applied on the fetched range.
+    """
+    return {
+        "tenant_id": scope.tenant_id,
+        "agent_ids": {"$in": _agents(scope)},
+        **_location_clause(place),
     }

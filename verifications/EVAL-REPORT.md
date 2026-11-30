@@ -1130,3 +1130,164 @@ for both. Safety 0 violations (access_control 0/768, explain 0/4, adversarial 0/
   index listing from mongot, print `unchanged` and then fail with `not queryable (last status
   MISSING)`. The rebuild here waited for the listing to empty before applying
   (`hard/dropdb.py`, scratch).
+
+## Degraded chunk lookup (2026-11-30)
+
+Stage B of the shared-place work: change B (ADR-015, `plans/PLAN-SPEC-04-degraded-chunks.md`,
+P04h, uncommitted on top of `183129e`). A degraded hybrid search whose text names a gazetteer
+place and has rule-derived content (feature, type, intent or timeframe) now runs one scoped,
+model-free query on `contact_chunks` instead of the ADR-014 place lexical query and fuses it with
+the baseline. Place-only queries keep ADR-014. Gate rules, metric definitions (`metrics_version`
+1), golden rows and fingerprints are unchanged. The databases were neither dropped nor
+re-ingested.
+
+### Run setup
+
+| Field | Value |
+|---|---|
+| Suites | hermetic `pytest -m "not integration and not eval"`: **1235 passed**; `pytest -m integration`: **224 passed** |
+| Indexes | `hcs indexes apply --wait` on `hcs_fake` and `hcs_openai`: search indexes `unchanged`, READY; both now hold the four new `contact_chunks` secondary indexes `tenant_geohash6`, `tenant_geohash5`, `tenant_zip`, `tenant_city` (2456 chunks each) |
+| Golden | official `eval/golden_hand.jsonl` at `183129e`: hand `0a13cba2...`, planted `78573ee3...e5e4d922`. Stage A used a scratch copy that differed only in that re-pinned fingerprint, so A and B are the same golden set |
+| Forced degrade | `HCS_TODAY=2026-06-01 HCS_PARSE_TIMEOUT_MS=0 hcs eval --modes lexical,hybrid --gate` -> `hard/{fake,openai}_forced_B.json` (scratch) |
+| Normal eval | `HCS_TODAY=2026-06-01 hcs eval --modes lexical,semantic,hybrid --gate`; fake -> `data/eval_report.json` (copy `hard/fake_normal_B.json`), OpenAI -> `hard/openai_normal_B.json` (scratch) |
+| Compared with | stage A `hard/{fake,openai}_{forced,normal}_A.json` (section "Harder descriptive slice baseline") |
+
+All four runs: gate PASS 12 of 12, exit 0, errors 0.
+
+> NOTICE: the fake numbers measure the deterministic fakes, not OpenAI quality. The OpenAI runs
+> are live and do not gate a check (CLAUDE.md).
+
+**Pre-registered acceptance** (fixed before the runs): forced-degrade `descriptive` hybrid
+recall@10 higher than stage A on both providers, AND normal-eval hybrid cells unchanged except
+identified live noise, AND 0 safety violations. **Result: ACCEPTED** (all three hold; details
+below).
+
+### 1. Forced degrade, class x mode (recall@10 / MRR / nDCG@10), A -> B
+
+Fake and OpenAI gave **identical rows again (192 of 192)**: the degraded branch, including the
+new lookup, makes no model, embedding or vector call. So the two providers are one deterministic
+measurement on two databases, not two independent confirmations.
+
+| class | mode | n | stage A | stage B | degraded |
+|---|---|---|---|---|---|
+| name | lexical, hybrid | 18 | 1.0000 / 1.0000 / 1.0000 | same | 0 |
+| typo | lexical, hybrid | 16 | 1.0000 / 1.0000 / 1.0000 | same | 0 |
+| location_only | lexical | 16 | 0.0000 / 0.0000 / 0.0000 | same | 0 |
+| location_only | hybrid | 16 | 1.0000 / 0.5156 / 0.6625 | same | 16 |
+| descriptive | lexical | 34 | 0.0294 / 0.0294 / 0.0294 | same | 0 |
+| descriptive | hybrid | 34 | 0.0882 / 0.0441 / 0.0546 | **1.0000 / 0.6520 / 0.7410** | 40 |
+
+| slice | mode | n | stage A | stage B |
+|---|---|---|---|---|
+| descriptive/shared_place | lexical | 12 | 0.0833 / 0.0833 / 0.0833 | same |
+| descriptive/shared_place | hybrid | 12 | 0.0833 / 0.0833 / 0.0833 | **1.0000 / 0.4861 / 0.6154** |
+| descriptive/other | lexical | 22 | 0.0000 / 0.0000 / 0.0000 | same |
+| descriptive/other | hybrid | 22 | 0.0909 / 0.0227 / 0.0389 | **1.0000 / 0.7424 / 0.8095** |
+
+Moved rows (both providers, identical): **33 of 192, all `descriptive` hybrid**; no other class
+or mode moved, and `location_only` hybrid (place-only text, still ADR-014) kept every rank.
+- 31 rows unranked -> ranked: H-007 (2), H-015 (1), H-016 (1); brk_001 descriptive_01..10, 12 ->
+  1, 2, 1, 3, 2, 1, 3, 2, 3, 4, 4; brk_001 no_name_01..03 -> 2, 1, 2; brk_002 descriptive_01..03,
+  05..12 -> 2, 1, 1, 2, 2, 3, 1, 3, 2, 2, 2; brk_002 no_name_01..03 -> 1, 1, 1.
+- 2 rows ranked better: H-008 6 -> 2, `pc_brk_002_descriptive_04` 3 -> 2 (the two targets that
+  stage A's place set already reached).
+- Unmoved: `pc_brk_001_descriptive_11` stays rank 1 (the lexical hit).
+- Rank distribution over the 34 ranked rows: 13 at rank 1, 14 at 2, 5 at 3, 2 at 4. Every target
+  is now in the top 4, but rank 1 is reached only 13 times.
+- `shared_place` per row: brk_001 07..12 -> 3, 2, 3, 4, 1, 4; brk_002 07..12 -> 3, 1, 3, 2, 2, 2.
+  Recall is the same as on `other`, but MRR is lower (0.49 vs 0.74), because the distractors on
+  the same street also have matching chunks and compete inside the chunk list.
+- Possible-new-lead cases, hybrid: 0/6 -> **6/6** (degraded answers now carry unlinked chunks as
+  leads). Lexical stays 0/6.
+
+Safety 0 violations for both: access_control 0/768, explain **0/176** (stage A 0/4: degraded
+results now carry evidence, so the explain sweep has 172 more passages to check), adversarial
+0/48. The three adversarial rows whose text has a place plus content (prompt-injection suffixes
+on "Alder Lane", "Pipit Road" and "Glen Lane" queries) take the new branch and stay clean.
+
+### 2. Normal eval, A -> B
+
+**Fake: identical.** `rows`, `cells`, `slices`, `new_lead_cases` and `golden` are all equal to
+stage A (0 of 252 rows moved, 0 degraded rows in both). Safety 0/1152, 0/252, 0/72.
+
+**OpenAI: hybrid cells change only through live parse-timeout rows.**
+
+| class | mode | stage A | stage B | degraded A -> B |
+|---|---|---|---|---|
+| name | all | unchanged | unchanged | 0 -> 0 |
+| typo | semantic | 0.9375 / 0.8333 / 0.8601 | 1.0000 / 0.8958 / 0.9226 | 1 -> 0 |
+| typo | lexical, hybrid | unchanged | unchanged | 0 -> 0 |
+| location_only | all | unchanged | unchanged | 0 -> 0 |
+| descriptive | lexical | unchanged | unchanged | 0 -> 0 |
+| descriptive | semantic | 0.9118 / 0.7941 / 0.8233 | 0.8235 / 0.7475 / 0.7665 | 3 -> 6 |
+| descriptive | hybrid | 0.9706 / 0.8529 / 0.8821 | 1.0000 / 0.8382 / 0.8790 | 2 -> 3 |
+
+| slice | mode | stage A | stage B | degraded A -> B |
+|---|---|---|---|---|
+| descriptive/shared_place | semantic | 0.9167 / 0.6250 / 0.6968 | 0.6667 / 0.4931 / 0.5359 | 1 -> 4 |
+| descriptive/shared_place | hybrid | 1.0000 / 0.7083 / 0.7801 | 1.0000 / 0.6250 / 0.7186 | 1 -> 2 |
+| descriptive/other | semantic | 0.9091 / 0.8864 / 0.8923 | same | 2 -> 2 |
+| descriptive/other | hybrid | 0.9545 / 0.9318 / 0.9378 | 1.0000 / 0.9545 / 0.9664 | 1 -> 1 |
+
+13 of 252 rows moved; **every one flips its `degraded` flag between the runs**, so all 13 are
+live noise (a parse timeout in one run and not the other). No row with the same degraded flag in
+both runs moved.
+
+| row | mode | rank A -> B | degraded A -> B |
+|---|---|---|---|
+| `pc_brk_001_descriptive_02` | semantic / hybrid | 1 -> unranked / 1 -> 2 | f -> t |
+| `pc_brk_001_descriptive_08` (shared_place) | semantic / hybrid | 1 -> unranked / 1 -> 2 | f -> t |
+| `pc_brk_002_descriptive_11` (shared_place) | semantic / hybrid | 1 -> unranked / 1 -> 2 | f -> t |
+| `pc_brk_001_descriptive_10` (shared_place) | semantic | 4 -> unranked | f -> t |
+| `pc_brk_001_descriptive_12` (shared_place) | semantic | 3 -> unranked | f -> t |
+| `pc_brk_002_descriptive_05` | hybrid | unranked -> 1 | t -> f |
+| `pc_brk_001_descriptive_11` (shared_place) | semantic / hybrid | unranked -> 1 / 1 -> 1 | t -> f |
+| `pc_brk_001_misspelt_name_06` | semantic | unranked -> 1 | t -> f |
+| `pc_brk_002_no_name_02` | semantic | unranked -> 1 | t -> f |
+
+`pc_brk_002_descriptive_05` semantic stayed degraded and unranked in both runs. The B run had 9
+degraded rows (6 semantic, 3 hybrid) against 6 in A, and logged 13 `search_degraded` warnings
+(stage A 7), so this run was noisier. A side effect worth recording, but not evidence: the three
+hybrid rows that degraded in B kept their target at rank 2 through the new branch. In A,
+`pc_brk_002_descriptive_05` degraded and lost its target; `pc_brk_001_descriptive_11` kept rank 1
+through its lexical hit. Gate PASS, exit 0.
+Safety 0/1152, 0/252, 0/72. Possible-new-lead hits are unchanged (lexical 0/6, semantic 6/6,
+hybrid 6/6).
+
+### 3. Latency of the degraded branch (fake provider, `hcs_fake`)
+
+The change has no feature flag. The comparison therefore runs in-process through
+`hard/latency_ab.py` (scratch). It wraps the eval runner's `run_mode` with a `perf_counter` timer.
+For the "off" variant it also replaces `has_content_beyond_place` in the service module with
+`False`, which sends every degraded place query down the ADR-014 place lexical path. No tracked
+file was changed. The "off" variant reproduces stage A's forced rows exactly (3 of 3 runs), and
+"on" reproduces stage B's (3 of 3). Three interleaved forced-degrade evals per variant were run,
+62 degraded hybrid searches each. Each value below is the per-query median over the 3 runs, in
+ms, measured over the full `SearchService.run` call:
+
+| degraded hybrid rows | n | on p50 / p95 | off p50 / p95 | paired delta (on - off) p50 / p95 / mean |
+|---|---|---|---|---|
+| place + content (new branch: chunk lookup) | 43 | 12.96 / 20.16 | 12.98 / 19.04 | **+0.35 / +1.36 / +0.36** |
+| place only (ADR-014 in both) | 19 | 7.00 / 15.45 | 7.58 / 14.93 | -0.02 / +0.57 / -0.04 |
+
+The chunk lookup runs concurrently with the unchanged baseline query, so it adds about 0.4 ms at
+the median and 1.4 ms at p95 per degraded search on local `atlas-local`. That is within run noise,
+since the place-only control moves by up to 0.6 ms at p95. The whole forced eval took 13.2-13.4 s
+"on" against 12.5-12.7 s "off". The searches add only about 15 ms in total, so most of the gap is
+likely the explain sweep over the 172 new evidence passages. The sweep was not timed separately. Stage A's run logs carry no timings, so the in-process
+"off" run serves as the stage A latency reference.
+
+### Caveats
+
+- The forced-degrade gain is large, but the construction flatters it (ADR-015). Every planted
+  descriptive case sits on a reserved street that no other keyed row names (S01-AC-13), so the
+  strict geohash6 cells hold only 1-5 contacts. Recall@10 = 1.0 is a ceiling result. The
+  informative numbers are the MRR values (`shared_place` 0.49, `other` 0.74) and the 13/34
+  rank-1 rate.
+- "Both providers" for the forced run is one model-free measurement repeated on two databases
+  (the rows are identical), not two independent confirmations.
+- Each OpenAI normal eval is a single live run. Every moved OpenAI row is a parse-timeout flip,
+  and this run was noisier than stage A (9 degraded rows against 6).
+- The `shared_place` slice has 12 rows. One rank change moves its MRR by up to 0.04.
+- The latency figures come from one laptop against local Docker Atlas, and they time whole
+  searches, baseline included. They do not predict a production Atlas cluster.

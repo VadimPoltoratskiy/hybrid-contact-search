@@ -97,6 +97,44 @@ async def test_s03_ac4_cli_second_apply_unchanged(
     ]
 
 
+# ---------------------------------------------------------------- S03-AC-26
+
+
+async def test_s03_ac26_cli_apply_creates_place_indexes(
+    atlas_uri: str,
+    atlas_db_name: Callable[[], str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    name = atlas_db_name()
+    settings = _settings(atlas_uri, name, tmp_path)
+    code = await amain(["indexes", "apply"], settings=settings)
+    out, err = _out_lines(capsys)
+    assert code == 0, err
+    assert out[:2] == [
+        "contacts.contacts_search: created",
+        "contact_chunks.contact_chunks_vec: created",
+    ]
+    expected = {
+        "tenant_geohash6": [("tenant_id", 1), ("geohash6", 1)],
+        "tenant_geohash5": [("tenant_id", 1), ("geohash5", 1)],
+        "tenant_zip": [("tenant_id", 1), ("zip", 1)],
+        "tenant_city": [("tenant_id", 1), ("city", 1)],
+    }
+    with _sync_client(atlas_uri) as client:
+        info = client[name]["contact_chunks"].index_information()
+    for index_name, key in expected.items():
+        assert info[index_name]["key"] == key, index_name
+    assert await amain(["indexes", "apply"], settings=settings) == 0
+    out, _err = _out_lines(capsys)
+    assert out == [
+        "contacts.contacts_search: unchanged",
+        "contact_chunks.contact_chunks_vec: unchanged",
+    ]
+    with _sync_client(atlas_uri) as client:
+        assert client[name]["contact_chunks"].index_information() == info
+
+
 # ---------------------------------------------------------------- S03-AC-6
 
 

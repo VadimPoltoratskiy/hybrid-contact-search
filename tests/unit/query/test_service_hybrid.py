@@ -17,9 +17,12 @@ from contact_search.domain.models import (
     ContactLink,
     LexicalHit,
     LexicalQuery,
+    LocationFilter,
     ParsedQuery,
+    PlaceChunk,
     SearchResponse,
     SecurityScope,
+    StoreError,
     VectorHit,
     VectorQuery,
 )
@@ -258,16 +261,67 @@ async def test_s04_ac49_baseline_and_flag_off_unchanged() -> None:
     assert response.degraded is True
     assert _summary(response) == BASELINE_EXPECTED
 
-    # (d) a failed parse of a query naming a place fuses the baseline with the place set
-    # (S04-AC-64, ADR-014): the script returns [A, B, C] for both lexical calls.
-    place = _harness(RuntimeError("parse failed"))
+    # (d) a failed parse of a query naming a place, whose chunk lookup fails, falls back to the
+    # baseline fused with the place set (S04-AC-76, S04-AC-64, ADR-014): the script returns
+    # [A, B, C] for both lexical calls.
+    place = build_harness(
+        parse_script={POOL_QUERY: RuntimeError("parse failed")},
+        store_kwargs={
+            "lexical_script": _lexical_script,
+            "vector_script": _vector_script,
+            "raise_on": {"chunks_at_place": StoreError("chunk query")},
+        },
+        rrf_k=60,
+    )
     response = await place.search.search(scn.LEAD_A, POOL_QUERY)
     assert response.degraded is True
+    assert len(place.store.calls_to("chunks_at_place")) == 1
     assert _summary(response) == [
         (A, 1 / 61 + 1 / 61, 1, None),
         (B, 1 / 62 + 1 / 61, 2, None),
         (C, 1 / 63 + 1 / 61, 3, None),
     ]
+
+    # (e) the same degraded query with a working chunk lookup fuses the baseline with the
+    # positional chunk-contact list (S04-AC-75, ADR-015): C's chunk matches pool and house
+    # (count 2), B's matches pool (count 1).
+    def place_chunks(scope: SecurityScope, place: LocationFilter) -> list[PlaceChunk]:
+        def chunk(chunk_id: str, contact_id: str, **fields: Any) -> PlaceChunk:
+            return PlaceChunk(
+                chunk_id=chunk_id,
+                doc_id=chunk_id.rsplit(":", 1)[0],
+                source="showing_notes",
+                event_date=date(2026, 4, 1),
+                text=f"note about {contact_id}",
+                links=(ContactLink(contact_id=contact_id, confidence=1.0, method="email"),),
+                **fields,
+            )
+
+        return [
+            chunk("showing_notes:9102:0", B, features=("pool",)),
+            chunk("showing_notes:9101:0", C, features=("pool",), property_type="house"),
+        ]
+
+    chunked = build_harness(
+        parse_script={POOL_QUERY: RuntimeError("parse failed")},
+        store_kwargs={
+            "lexical_script": _lexical_script,
+            "vector_script": _vector_script,
+            "place_chunk_script": place_chunks,
+        },
+        rrf_k=60,
+    )
+    response = await chunked.search.search(scn.LEAD_A, POOL_QUERY)
+    assert response.degraded is True
+    assert _summary(response) == [
+        (C, 1 / 63 + 1 / 61, 1, None),
+        (B, 1 / 62 + 1 / 62, 2, None),
+        (A, 1 / 61, 3, None),
+    ]
+    by_id = {r.contact_id: r for r in response.results}
+    assert [p.chunk_id for p in by_id[C].evidence] == ["showing_notes:9101:0"]
+    assert [p.chunk_id for p in by_id[B].evidence] == ["showing_notes:9102:0"]
+    assert by_id[A].evidence == ()
 
 
 async def test_s04_ac49_choice_spy_receives_parse_and_clauses(

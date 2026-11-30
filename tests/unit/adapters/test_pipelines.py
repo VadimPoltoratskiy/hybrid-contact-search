@@ -8,9 +8,11 @@ import pytest
 from contact_search.adapters.mongo.pipelines import (
     CHUNK_PROJECTION,
     CONTACT_PROJECTION,
+    PLACE_CHUNK_PROJECTION,
     chunk_fetch_filter,
     hydrate_filter,
     lexical_pipeline,
+    place_chunk_filter,
     security_compound_filter,
     vector_pipeline,
 )
@@ -23,6 +25,7 @@ from contact_search.domain.models import (
     GeoMatch,
     LexicalQuery,
     LocationFilter,
+    PlaceChunk,
     SecurityScope,
     VectorQuery,
 )
@@ -387,3 +390,59 @@ def test_s04_ac16_inclusive_date_range_as_utc_datetimes() -> None:
         assert isinstance(bound, datetime)
         assert bound.utcoffset() is not None
     assert {"features": {"$in": ["pool", "garage"]}} in clauses
+
+
+# ---------------------------------------------------------------- S04-AC-71, S04-AC-78
+
+
+def _scope_part() -> dict[str, Any]:
+    return {"tenant_id": "brk_001", "agent_ids": {"$in": ["agt_101", "agt_102"]}}
+
+
+def test_s04_ac71_place_chunk_filter_shapes() -> None:
+    plan = location_filter(_street_match())
+    assert plan is not None
+    cells6 = plan.vector
+    assert cells6.field == "geohash6"
+    assert len(cells6.values) == 9
+    cells5 = LocationFilter(field="geohash5", values=plan.geohash5_cells)
+    assert len(cells5.values) == 9
+    zip_place = LocationFilter(field="zip", values=("40712",))
+    city_place = LocationFilter(field="city", values=("Harrow Bay",))
+    expected = [
+        (cells6, {"geohash6": {"$in": list(cells6.values)}}),
+        (cells5, {"geohash5": {"$in": list(cells5.values)}}),
+        (zip_place, {"zip": {"$eq": "40712"}}),
+        (city_place, {"city": {"$eq": "Harrow Bay"}}),
+    ]
+    for place, clause in expected:
+        built = place_chunk_filter(SCOPE, place)
+        assert built == {**_scope_part(), **clause}
+        assert set(built) == {"tenant_id", "agent_ids", place.field}
+        for key in _walk_keys(built):
+            assert not key.startswith(("$search", "$vectorSearch")), key
+
+
+def test_s04_ac71_projection_carries_every_place_chunk_field() -> None:
+    assert set(PLACE_CHUNK_PROJECTION) - {"_id"} == set(PlaceChunk.model_fields)
+    assert set(ChunkView.model_fields) <= set(PLACE_CHUNK_PROJECTION)
+    assert "embedding" not in PLACE_CHUNK_PROJECTION
+    assert PLACE_CHUNK_PROJECTION["_id"] == 0
+    included = {k for k, v in PLACE_CHUNK_PROJECTION.items() if v not in (0, False)}
+    assert not included & FORBIDDEN
+
+
+def test_s04_ac78_place_chunk_filter_scope_inside() -> None:
+    plan = location_filter(_street_match())
+    assert plan is not None
+    built = place_chunk_filter(SCOPE, plan.vector)
+    assert built["tenant_id"] == SCOPE.tenant_id
+    assert built["agent_ids"] == {"$in": list(SCOPE.visible_agent_ids)}
+    assert "geohash6" in built  # one filter document: scope and place together
+    hostile = 'Austin"}, {"$where": "1"}'
+    injected = place_chunk_filter(SCOPE, LocationFilter(field="city", values=(hostile,)))
+    assert injected == {**_scope_part(), "city": {"$eq": hostile}}
+    assert _walk_keys(injected) == {"tenant_id", "agent_ids", "$in", "city", "$eq"}
+    empty = scope_from_auth(scn.EMPTY_A)
+    with pytest.raises(ValueError, match="no visible agents"):
+        place_chunk_filter(empty, plan.vector)

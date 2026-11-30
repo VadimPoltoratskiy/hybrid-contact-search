@@ -9,6 +9,10 @@ fixed here (``MANAGED_SEARCH_INDEXES``).
   changed ``contacts_search`` is updated in place, and a changed ``contact_chunks_vec`` is
   dropped and recreated under the same name (ADR-008 "Decision update (2026-11-29)"). A
   ``numDimensions`` change is refused before any search-index write (D14).
+- ``ensure_collections`` adds the four ``contact_chunks`` place indexes (``tenant_geohash6``,
+  ``tenant_geohash5``, ``tenant_zip``, ``tenant_city``) that serve the degraded place chunk
+  query; a plain index whose key pattern already exists under any name is left alone
+  (S03-AC-26, S03-AC-27, ADR-015).
 - ``probe_search_service`` is read-only; ``wait_for_search_service`` retries it only on network
   errors and ``RETRYABLE_STARTUP_CODES``. Index conflicts are real errors and never retried.
 - ``wait_ready`` waits until an index is ``READY`` and queryable (with the desired definition);
@@ -80,6 +84,10 @@ SECONDARY_INDEXES: Final[dict[str, tuple[IndexModel, ...]]] = {
     "contact_chunks": (
         IndexModel([("chunk_id", ASCENDING)], name="chunk_id_unique", unique=True),
         IndexModel([("doc_id", ASCENDING), ("ordinal", ASCENDING)], name="doc_id_ordinal"),
+        IndexModel([("tenant_id", ASCENDING), ("geohash6", ASCENDING)], name="tenant_geohash6"),
+        IndexModel([("tenant_id", ASCENDING), ("geohash5", ASCENDING)], name="tenant_geohash5"),
+        IndexModel([("tenant_id", ASCENDING), ("zip", ASCENDING)], name="tenant_zip"),
+        IndexModel([("tenant_id", ASCENDING), ("city", ASCENDING)], name="tenant_city"),
     ),
     "ingest_state": (),  # the default _id index carries the per-kind layout
     "dead_letter": (
@@ -351,6 +359,11 @@ async def ensure_collections(
     Unmanaged collections and indexes are never touched. Called once, without retry; an
     ``OperationFailure`` (85 ``IndexOptionsConflict``, 86 ``IndexKeySpecsConflict``, ...)
     propagates unchanged and nothing is dropped.
+
+    A plain model (no option but ``name``) whose key pattern equals the key of an existing index,
+    under any name, is not sent: that index is left unchanged, and a second run creates nothing
+    (S03-AC-26). Every other model goes to ``create_indexes`` as before, so a same-name index
+    with other keys or other options still raises 85/86 (S03-AC-9).
     """
     for name in collections:
         if name not in SECONDARY_INDEXES:
@@ -361,8 +374,36 @@ async def ensure_collections(
             await ensure_collection(db, name)
     for name in collections:
         models = SECONDARY_INDEXES[name]
-        if models:
-            await db[name].create_indexes(list(models))
+        if not models:
+            continue
+        info = await db[name].index_information()
+        present = {_key_pattern(spec.get("key", ())) for spec in info.values()}
+        wanted = [m for m in models if not (_is_plain(m) and _model_key(m) in present)]
+        if wanted:
+            await db[name].create_indexes(wanted)
+
+
+_PLAIN_INDEX_FIELDS: Final = frozenset({"key", "name"})
+KeyPattern = tuple[tuple[str, Any], ...]
+
+
+def _key_pattern(key: object) -> KeyPattern:
+    """Ordered ``(field, direction)`` pairs of an index key (a mapping or a list of pairs)."""
+    if isinstance(key, Mapping):
+        items: list[Any] = list(key.items())
+    elif isinstance(key, list | tuple):
+        items = list(key)
+    else:
+        items = []
+    return tuple((str(field), direction) for field, direction in items)
+
+
+def _model_key(model: IndexModel) -> KeyPattern:
+    return _key_pattern(model.document["key"])
+
+
+def _is_plain(model: IndexModel) -> bool:
+    return set(model.document) <= _PLAIN_INDEX_FIELDS
 
 
 # ---------------------------------------------------------------- startup probe

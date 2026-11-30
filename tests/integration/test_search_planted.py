@@ -345,3 +345,75 @@ async def test_s04_ac63_forced_degrade_returns_place_contacts(
     assert pairs > 0
     assert len(olive_users) == 2  # both visible users of the Olive Way case were checked
     assert problems == []
+
+
+# ---------------------------------------------------------------- S04-AC-74 (P04h-T8, ADR-015)
+
+
+async def test_s04_ac74_forced_degrade_descriptive_targets_with_evidence(
+    planted: Planted, e2e_db_name: str
+) -> None:
+    """A zero parse timeout degrades every search; the rule-derived chunk lookup still finds an
+    expected contact of every descriptive case and shows its evidence."""
+    p = planted
+    cases = p.cases("descriptive")
+    assert cases, "the manifest must plant descriptive cases"
+    settings = Settings(_env_file=None, db=e2e_db_name, data_dir=_data_dir(), parse_timeout_ms=0)
+    today = date.fromisoformat(p.manifest["today"])
+    services = build_query_services(
+        settings,
+        db=p.db,
+        today=today,
+        now=lambda: datetime.combine(today, datetime.now(UTC).time(), UTC),
+    )
+    link_min = settings.link_confidence_min
+    problems: list[str] = []
+    checked_variants: set[str] = set()
+    pairs = 0
+    for case in cases:
+        expected = set(case["expected_contact_ids"])
+        for auth in _visible_users(p, case):
+            pairs += 1
+            run = await services.search.run(auth, case["query"], "hybrid")
+            response = run.response
+            label = f"{case['case_id']}/{auth.user_id}"
+            if response.degraded is not True:
+                problems.append(f"{label}: not degraded")
+            if run.trace["location_source"] != "gazetteer_fallback":
+                problems.append(f"{label}: location_source {run.trace['location_source']!r}")
+            trace_filter = run.trace["filter"]
+            content = trace_filter if isinstance(trace_filter, dict) else {}
+            prop = content.get("property") or {}
+            if not (
+                prop.get("type")
+                or prop.get("features")
+                or content.get("intent")
+                or content.get("timeframe")
+            ):
+                problems.append(f"{label}: no derived content")
+            if any(r.semantic_rank is not None for r in response.results):
+                problems.append(f"{label}: semantic_rank in a degraded response")
+            if response.relaxations != ():
+                problems.append(f"{label}: relaxations in a degraded response")
+            problems += [f"{label}: {b}" for b in _out_of_scope(p, auth, response)]
+            targets = [r for r in response.results if r.contact_id in expected and r.evidence]
+            if not targets:
+                problems.append(f"{label}: no expected contact with evidence")
+            for result in targets:
+                if not 1 <= len(result.evidence) <= 3:
+                    problems.append(f"{label}: {len(result.evidence)} evidence items")
+                for passage in result.evidence:
+                    doc = await p.db["contact_chunks"].find_one(
+                        {"chunk_id": passage.chunk_id}, projection={"_id": 0, "links": 1}
+                    )
+                    links = {
+                        link["contact_id"]: link["confidence"]
+                        for link in (doc or {}).get("links") or ()
+                    }
+                    if links.get(result.contact_id, 0.0) < link_min:
+                        problems.append(f"{label}: {passage.chunk_id} not linked at >= 0.9")
+            checked_variants.add(case.get("variant") or "other")
+    assert pairs > 0
+    assert "shared_place" in checked_variants
+    assert "other" in checked_variants or "timeframe" in checked_variants
+    assert problems == []
