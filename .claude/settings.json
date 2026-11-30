@@ -19,8 +19,7 @@
       "Bash(git rev-parse*)"
     ],
     "deny": [
-      "Read(./.env)",
-      "Bash(git push*)"
+      "Read(./.env)"
     ]
   },
   "hooks": {

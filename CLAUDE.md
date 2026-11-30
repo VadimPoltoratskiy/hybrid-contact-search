@@ -101,6 +101,6 @@ Also see the `mongodb-atlas-search`, `langchain-openai-adapters` and `security` 
 
 ## Git policy
 
-- Never push.
+- Push only when the user asks (remote: `origin`, GitHub). Agents and workflows never push on their own.
 - Commit only at approved checkpoints, after a wave passes its gate. `/implement` and the agents never commit.
 - The commit gate is the git pre-commit hook; run `make hooks` once per clone. Never bypass it: no `--no-verify` / `-n`, no `-c core.hooksPath=...` override.
