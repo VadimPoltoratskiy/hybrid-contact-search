@@ -1,7 +1,7 @@
 # Architecture Decision Records
 
 Short MADR style: Status, Context, Decision, Consequences; at most 40 lines each.
-ADR-001..006 are transcribed from `docs/design/DESIGN.md` §4. ADR-007..012 record pet-project
+ADR-001..006 are transcribed from `docs/design/DESIGN.md` §4. ADR-007..014 record pet-project
 decisions from `docs/design/BLUEPRINT.md` (D-numbers cited in each ADR).
 
 | ADR | Title | Status |
@@ -19,6 +19,7 @@ decisions from `docs/design/BLUEPRINT.md` (D-numbers cited in each ADR).
 | [011](ADR-011-router-in-fastapi.md) | B1 router inside FastAPI, semantic feature flag | Accepted |
 | [012](ADR-012-pymongo-direct.md) | Direct pymongo aggregation; LangChain only for models and splitter | Accepted |
 | [013](ADR-013-tiered-relaxation.md) | Tiered relaxation keeps stricter-filter hits ahead | Accepted |
+| [014](ADR-014-parse-timeout-resilience.md) | Parse-timeout resilience: startup warm-up and location-aware degraded response | Accepted |
 
 ## Adding an ADR
 Next number, file `ADR-0NN-<slug>.md`, same four sections. A decision that changes an earlier

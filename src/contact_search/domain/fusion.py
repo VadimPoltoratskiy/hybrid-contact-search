@@ -17,6 +17,11 @@ call after the i-th applied step (S04-Q24, ADR-013). ``tiered_union`` keeps, per
 strictest tier that returned it with that tier's raw score (S04-AC-50). Chunks, contacts,
 evidence and leads are ordered by ``(tier asc, score desc, id asc)`` (S04-AC-51, S04-AC-52).
 The tier and the score are never combined into one number, and scores stay raw.
+
+A degraded hybrid search with a gazetteer place (S04-AC-64, ADR-014) fuses the positional
+baseline with the place query's list, which is a set (every member at rank 1, as S04-AC-48),
+with no semantic list. ``fuse_degraded_place`` reports ``lexical_rank`` as each result's 1-based
+position in the fused order (S04-Q28) and never a ``semantic_rank``.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -227,6 +232,38 @@ def rrf(
         entries.append(FusedEntry(contact_id=cid, score=score, lexical_rank=lr, semantic_rank=sr))
     entries.sort(key=lambda e: (-e.score, e.contact_id))
     return entries[:limit]
+
+
+def fuse_degraded_place(
+    baseline: Sequence[str],
+    place: Iterable[str],
+    *,
+    k: int,
+    limit: int = RESULT_CAP,
+) -> list[FusedEntry]:
+    """The degraded response with a place list (S04-AC-64, S04-Q28, ADR-014). Raw floats.
+
+    Score: ``1 / (k + baseline rank)`` for a baseline member plus ``1 / (k + 1)`` for a member
+    of the place set (input order and duplicates are irrelevant). Candidates are the union,
+    sorted by ``(-score, contact_id)`` and cut to ``limit``; ``lexical_rank`` is the 1-based
+    position in that cut order and ``semantic_rank`` is always ``None``.
+    """
+    base_rank = {cid: i for i, cid in enumerate(baseline, start=1)}
+    place_set = set(place)
+    scored: list[tuple[float, str]] = []
+    for cid in sorted(set(base_rank) | place_set):
+        score = 0.0
+        br = base_rank.get(cid)
+        if br is not None:
+            score += 1 / (k + br)
+        if cid in place_set:
+            score += 1 / (k + 1)
+        scored.append((score, cid))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    return [
+        FusedEntry(contact_id=cid, score=score, lexical_rank=pos, semantic_rank=None)
+        for pos, (score, cid) in enumerate(scored[:limit], start=1)
+    ]
 
 
 def _passage(tiered: TieredHit) -> EvidencePassage:

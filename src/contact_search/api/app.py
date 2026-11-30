@@ -4,10 +4,16 @@
 them. Every error body is a fixed ``{"detail": "<message>"}`` per status, logged server-side
 by type only, so no stack trace, driver or model text, setting value or token reaches a client.
 There is no CORS middleware and no docs UI.
+
+An optional ``startup`` hook (an opaque callable chosen by bootstrap, S04-AC-59) runs in the
+FastAPI lifespan before the first request; any ``Exception`` from it is logged as
+``startup_hook_failed`` with its type only and startup continues (S04-AC-60). Without a hook no
+lifespan is installed.
 """
 
 import logging
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from http import HTTPStatus
 from pathlib import Path
 from typing import Final
@@ -150,6 +156,26 @@ def _install_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(Exception, on_unhandled)
 
 
+type StartupHook = Callable[[], Awaitable[None]]
+
+
+def _startup_lifespan(
+    startup: StartupHook,
+) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        try:
+            await startup()
+        except Exception as exc:  # never fatal (S04-AC-60); the type only, never its text
+            logger.warning(
+                "startup_hook_failed",
+                extra={"event": "startup_hook_failed", "error_type": type(exc).__name__},
+            )
+        yield
+
+    return lifespan
+
+
 def create_app(
     *,
     search: SearchService,
@@ -157,8 +183,10 @@ def create_app(
     feedback: FeedbackService,
     registry: Mapping[str, AuthContext],
     static_dir: Path | None = None,
+    startup: StartupHook | None = None,
 ) -> FastAPI:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    lifespan = _startup_lifespan(startup) if startup is not None else None
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(SecurityHeadersMiddleware)
     _install_error_handlers(app)
 

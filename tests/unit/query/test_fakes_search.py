@@ -5,7 +5,7 @@ import typing
 
 from contact_search import ports
 from contact_search.domain import geohash
-from contact_search.domain.models import LexicalQuery, SecurityScope, VectorQuery
+from contact_search.domain.models import LexicalQuery, LocationFilter, SecurityScope, VectorQuery
 from contact_search.domain.security import scope_from_auth
 from tests.fakes.search import scenario as scn
 from tests.fakes.search.geocoder import FakeGeocoder
@@ -96,3 +96,31 @@ def test_s04_ac45_scenario_is_deterministic() -> None:
     assert scn.build().chunks[0]["text"] != "mutated"
     assert scn.TWO_CELLS_AWAY_G6 not in geohash.cell_and_neighbours(scn.STREET_G6)
     assert scn.TWO_CELLS_AWAY_G6[:5] in geohash.cell_and_neighbours(scn.STREET_G6[:5])
+
+
+async def test_s04_ac63_fake_coarse_only_query_matches_place() -> None:
+    store = InMemorySearchStore.from_scenario()
+    scope = scope_from_auth(scn.LEAD_A)
+    coarse = LocationFilter(field="zip", values=("78734",))
+    hits = await store.lexical_search(scope, LexicalQuery(coarse=coarse, limit=50))
+    visible = {
+        cid
+        for cid, doc in store.contacts.items()
+        if doc["tenant_id"] == scope.tenant_id
+        and set(doc["agent_ids"]) & set(scope.visible_agent_ids)
+    }
+    expected = sorted(
+        cid for cid in visible if str(store.contacts[cid].get("zip", "")).lower() == "78734"
+    )
+    assert expected  # the scenario has visible contacts at 78734
+    assert [h.contact_id for h in hits] == expected
+    assert all(h.score == 1.0 for h in hits)
+    assert {h.contact_id for h in hits} <= visible
+    outside = {cid for cid in store.contacts if cid not in visible}
+    assert not {h.contact_id for h in hits} & outside
+    # A name query with the same coarse equality still scores as before (coarse is a filter).
+    named = await store.lexical_search(
+        scope, LexicalQuery(name_text="Dana Pedersen", coarse=coarse, limit=50)
+    )
+    assert named[0].contact_id == scn.DANA
+    assert named[0].score == 2.0

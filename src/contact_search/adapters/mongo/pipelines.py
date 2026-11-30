@@ -81,7 +81,14 @@ def _coarse_clause(coarse: LocationFilter) -> Stage:
 
 
 def lexical_pipeline(scope: SecurityScope, spec: LexicalQuery) -> list[Stage] | None:
-    """The ``$search`` pipeline on ``contacts``, or ``None`` when ``should`` is empty (A.6.6)."""
+    """The ``$search`` pipeline on ``contacts``, or ``None`` when nothing can match (A.6.6).
+
+    ``coarse`` (zip or city equality) is a ``compound.filter`` clause next to the scope when any
+    other ``should`` clause exists. A coarse place query with no name text, email, phone or
+    ``near`` (the degraded place query, S04-AC-63, ADR-014) makes the equality its only match
+    condition: the only ``should`` clause, with only the scope in ``compound.filter``. With no
+    ``should`` clause and no ``coarse``, the result is ``None``.
+    """
     should: list[Stage] = []
     if spec.name_text:
         should.append(
@@ -109,10 +116,13 @@ def lexical_pipeline(scope: SecurityScope, spec: LexicalQuery) -> list[Stage] | 
                 }
             }
         )
-    if not should:
-        return None
+    coarse_only = not should
+    if coarse_only:
+        if spec.coarse is None:
+            return None
+        should.append(_coarse_clause(spec.coarse))
     filters = security_compound_filter(scope)
-    if spec.coarse is not None:
+    if spec.coarse is not None and not coarse_only:
         filters.append(_coarse_clause(spec.coarse))
     return [
         {

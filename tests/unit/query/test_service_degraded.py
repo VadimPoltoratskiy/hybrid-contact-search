@@ -1,4 +1,8 @@
-"""P04a-T6: degraded fallback and store errors (AC-9, S04-AC-34, S04-AC-36, S04-AC-37)."""
+"""P04a-T6: degraded fallback and store errors (AC-9, S04-AC-34, S04-AC-36, S04-AC-37).
+
+P04g-T4: ``QUERY`` names no gazetteer place, so the degraded response is exactly the baseline
+(S04-AC-65); the place variant lives in ``test_degraded_place.py`` (S04-AC-63, ADR-014).
+"""
 
 import logging
 from typing import Any
@@ -10,7 +14,7 @@ from contact_search.domain.models import SearchResponse, StoreError
 from tests.fakes.search import scenario as scn
 from tests.fakes.search.app import build_harness, comparable
 
-QUERY = "Dana Pedersen house with a pool near Lakeview Drive"
+QUERY = "Dana Pedersen house with a pool"
 
 
 async def _baseline(query: str = QUERY) -> SearchResponse:

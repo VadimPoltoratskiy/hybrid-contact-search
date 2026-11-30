@@ -788,3 +788,175 @@ Possible-new-lead cases are unchanged in both providers: lexical 0/6, semantic 6
   `location_source` per row, so the eval-run fallback count is inferred (0 or 1), not measured.
 - `data/eval_report.json` now holds this run's fake numbers, which are identical to the P04d
   numbers. The pre-change copy is kept in scratch (`qplaces/fake_before.json`).
+
+## Parse-timeout resilience (2026-11-30)
+
+Validation of `plans/PLAN-SPEC-04-timeout.md` (P04g; SPEC-04 S04-AC-59..S04-AC-68, ADR-014),
+uncommitted on top of `ae9fbc9`. It adds two things. First, a startup warm-up: one bounded parse
+call and one bounded embed call when `hcs serve` starts with the flag on, and when an eval
+selects `semantic` or `hybrid`. Second, a location-aware degraded response: when a hybrid search
+degrades, a gazetteer scan of the query runs a scoped place query next to the lexical baseline,
+and the two are fused by RRF with the place list as a set. The golden set, planted cases and
+metric definitions are unchanged (hand `c40d2197...a788c`, planted `81ffcefe...ec02ad`,
+metrics v1).
+
+### Run setup
+
+No DB was dropped or re-ingested. Both DBs are as the "Query-side gazetteer fallback" run left
+them. Unless noted, `HCS_TODAY=2026-06-01`.
+
+| Field | Value |
+|---|---|
+| Before | scratch `git worktree` of `ae9fbc9`, run with the project venv (`PYTHONPATH=<worktree>/src`, cwd = repo root so `data/` and `.env` resolve as for "after"); removed at the end |
+| After | the current working tree (P04g changes uncommitted) |
+| Forced degrade | `HCS_PARSE_TIMEOUT_MS=0`, `hcs eval --modes lexical,hybrid`, reports `timeout/<provider>_forced_<before\|after>.json` (scratch) |
+| Normal eval | `hcs eval --modes lexical,semantic,hybrid --gate`, no override: fake to `data/eval_report.json` (previous copy kept as `timeout/fake_before.json`), OpenAI to `openai/eval_timeout.json` (scratch), compared with `openai/eval_qplaces.json` |
+| Warm-up | `hcs serve` with `HCS_MODEL_PROVIDER=openai HCS_DB=hcs_openai`, 3 fresh starts per tree (`timeout/warm_trials.py`, logs `timeout/serve_<tree>_<n>.log`, scratch) |
+
+Pre-gate suites on this working tree (Docker atlas-local up and healthy): the hermetic suite
+`pytest -m "not integration and not eval"` passed 1140 tests (1 expected warning from the
+socket-blocking self-test). `pytest -m integration` passed 212 tests (211 before, plus the
+added P04g test).
+
+> NOTICE: the fake numbers measure the deterministic fakes, not OpenAI quality. The OpenAI runs
+> are live and do not gate a check (CLAUDE.md).
+
+### 1. Forced degrade (`HCS_PARSE_TIMEOUT_MS=0`), hybrid cells (recall@10 / MRR / nDCG@10)
+
+Fake and OpenAI gave **identical rows** (168 of 168 per tree, rank and degraded flag), as
+expected: the degraded branch makes no model, embedding or vector call. One table covers both.
+
+| class | n | before (`ae9fbc9`) | after (P04g) | degraded rows (before / after) |
+|---|---|---|---|---|
+| name | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0 / 0 |
+| typo | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0 / 0 |
+| location_only | 16 | 0.0000 / 0.0000 / 0.0000 | **1.0000 / 0.5156 / 0.6625** | 16 / 16 |
+| descriptive | 22 ranked (28 rows) | 0.0000 / 0.0000 / 0.0000 | **0.0909 / 0.0227 / 0.0389** | 28 / 28 |
+
+Lexical cells are unchanged in both trees: name and typo 1.0, location_only and descriptive 0.0,
+with 0 degraded. Errors are 0 everywhere. Every run exited 0, and safety had 0 violations
+(access_control 0/672, explain 0/4, adversarial 0/48).
+
+**Degraded coverage:** every hybrid row that reaches the model path was degraded, in both trees
+and both providers: 50 of 50 (16 location_only, 28 descriptive including the 6 new-lead rows,
+6 adversarial). The 34 name and typo hybrid rows route to the name path, which never calls the
+model (P1-LEX), so the parse timeout does not apply to them and they were not degraded. This is
+the expected behaviour, not a gap.
+
+Moved rows (identical for both providers): 18 hybrid rows went from unranked to ranked, and no
+row got worse.
+- location_only 16/16: H-005 -> 2, H-006 -> 3, H-013 -> 2, H-014 -> 4, brk_001_location_only_01..06
+  -> 2, 1, 2, 4, 3, 2, brk_002_location_only_01..06 -> 2, 3, 1, 4, 2, 1.
+- descriptive 2/22: H-008 -> 6, P-pc_brk_002_descriptive_04 -> 3.
+
+Possible-new-lead hits in hybrid are 0/6 in both trees. That is expected: a degraded response
+carries no leads.
+
+### 2. Normal eval (no override), before -> after
+
+**Fake:** all 12 cells are identical, and **0 of 252 rows changed.** Degraded 0, errors 0. Gate
+PASS (12 of 12), exit 0. Safety 0 violations (access_control 0/1008, explain 0/204,
+adversarial 0/72). New-lead hits are unchanged (lexical 0/6, semantic 6/6, hybrid 6/6). Nothing
+degrades on the fake provider, so the new degraded branch never runs here.
+
+**OpenAI** (`eval_qplaces.json` -> `eval_timeout.json`):
+
+| class | mode | n | before | after | degraded (b -> a) |
+|---|---|---|---|---|---|
+| name | lexical | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0 -> 0 |
+| name | semantic | 18 | 0.4444 / 0.4444 / 0.4444 | 0.3889 / 0.3889 / 0.3889 * | 0 -> 1 |
+| name | hybrid | 18 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0 -> 0 |
+| typo | lexical | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0 -> 0 |
+| typo | semantic | 16 | 1.0000 / 0.8958 / 0.9226 | 1.0000 / 0.8958 / 0.9226 | 0 -> 0 |
+| typo | hybrid | 16 | 1.0000 / 1.0000 / 1.0000 | 1.0000 / 1.0000 / 1.0000 | 0 -> 0 |
+| location_only | lexical | 16 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0 -> 0 |
+| location_only | semantic | 16 | 0.1875 / 0.1111 / 0.1343 | 0.1875 / 0.1111 / 0.1343 | 0 -> 0 |
+| location_only | hybrid | 16 | 1.0000 / 0.5875 / 0.6871 | 1.0000 / 0.5875 / 0.6871 | 0 -> 0 |
+| descriptive | lexical | 22 | 0.0000 / 0.0000 / 0.0000 | 0.0000 / 0.0000 / 0.0000 | 0 -> 0 |
+| descriptive | semantic | 22 | 1.0000 / 0.9773 / 0.9832 | 0.9091 / 0.8864 / 0.8923 * | 0 -> 3 |
+| descriptive | hybrid | 22 | 1.0000 / 0.9773 / 0.9832 | 1.0000 / 0.9432 / 0.9573 * | 0 -> 0 |
+
+Gate PASS (12 of 12) before and after, exit 0. Safety had 0 violations in both runs
+(access_control 0/1008, explain 0/204, adversarial 0/72). The run logged 4 `search_degraded`
+and 2 `explain_unavailable` warnings, and no `model_warmup_failed`.
+
+Per-row movement (5 of 252 rows):
+
+| row | class | mode | first relevant rank before -> after | degraded | attribution |
+|---|---|---|---|---|---|
+| H-002 | name | semantic | 1 -> unranked | false -> true | **live noise** (parse timeout; the semantic mode is out of P04g scope) |
+| P-pc_brk_001_no_name_03 | descriptive | semantic | 1 -> unranked | false -> true | **live noise** (parse timeout) |
+| P-pc_brk_002_descriptive_05 | descriptive | semantic | 1 -> unranked | false -> true | **live noise** (parse timeout) |
+| P-pc_brk_001_possible_new_lead_02 | descriptive | semantic | unranked -> unranked | false -> true | **live noise** (parse timeout; no ranked relevant row) |
+| P-pc_brk_001_no_name_01 | descriptive | hybrid | 1 -> 4 | false -> false | **live noise, most likely** (see below) |
+
+P-pc_brk_001_no_name_01 hybrid did not degrade, so the new degraded branch did not produce it.
+P04g leaves the non-degraded hybrid ranking untouched: the fake eval is identical on 252 of 252
+rows. A 5-repeat live check of this row with a fresh service per repeat
+(`timeout/repeat_row.py`; `repeat_before.jsonl` and `repeat_after.jsonl`, scratch) gave rank 1
+in 5 of 5 runs on `ae9fbc9`. On the current tree it gave rank 1 in the 4 non-degraded runs,
+each with the same parse (`location_text` "Curlew Way", house, 5 beds, garden, buyer). The eval
+run's own parse is not recorded, so the rank 4 is attributed to parse variance and not proven.
+The first repeat on the current tree was a cold-start parse timeout: that script does not call
+the warm-up. It degraded with `location_source` `gazetteer_fallback` (Curlew Way, `geohash6`),
+and the expected contact was **not** in the top 10. See the caveats.
+
+\* Every changed cell comes from the rows above. The semantic mode has no location-aware
+degraded branch (by design, S04-AC-67), so a live parse timeout there still drops the row.
+
+### 3. Startup warm-up: first descriptive request after a fresh `hcs serve` (OpenAI)
+
+Method: 3 fresh server starts per tree on port 8000 (the fixed `SERVE_PORT`, checked free
+before each start). The script polled `GET /healthz` every 20 ms until it answered. Uvicorn
+binds the socket only after the lifespan finishes, so readiness includes the warm-up. It then
+sent one `POST /search` at once, as the brk_001 team lead, with the golden descriptive query
+"owner putting a 5-bed townhouse with a fireplace on the market at Rowan Road", and stopped the
+server with SIGINT. The token was read from `data/users.json` inside the script and never
+printed. Parse budget: 1500 ms (OpenAI default).
+
+| tree | trial | ready after start | first `/search` latency | degraded | results |
+|---|---|---|---|---|---|
+| after (warm-up) | 1 | 2.33 s | 1366 ms | false | 20 |
+| after (warm-up) | 2 | 1.91 s | 1451 ms | false | 20 |
+| after (warm-up) | 3 | 1.77 s | 1539 ms | false | 20 |
+| before (`ae9fbc9`) | 1 | 0.94 s | 1550 ms | **true** (`cause=timeout stage=parse`) | 3 |
+| before (`ae9fbc9`) | 2 | 0.91 s | 1336 ms | false | 20 |
+| before (`ae9fbc9`) | 3 | 0.91 s | 1455 ms | false | 20 |
+
+Summary: with the warm-up, 0 of 3 first requests degraded. Without it, 1 of 3 degraded at the
+parse budget, and that response had 3 results instead of 20. Readiness is about 1 s later with
+the warm-up (median 1.91 s vs 0.91 s). Latency of the non-degraded first requests is about the
+same (1366-1539 ms vs 1336-1455 ms).
+
+Log evidence (`serve_after_{1,2,3}.log`): between `Waiting for application startup.` and
+`Application startup complete.` each log has exactly two OpenAI requests, one `POST
+.../v1/embeddings` and one `POST .../v1/chat/completions`, both `200 OK`. The `before` logs have
+none. No log has `model_warmup_failed`, `startup_hook_failed`, the warm-up texts, the search
+query text, or a bearer token. On success the warm-up writes no named event. By design
+(S04-AC-60), the only warm-up record is `model_warmup_failed`, so the evidence that it ran is
+the pair of startup HTTP lines (URL and status only, no prompt text). The OpenAI eval runs on
+the current tree also logged no `model_warmup_failed`.
+
+### Caveats
+
+- The warm-up sample is tiny: 3 starts per tree, a single live query, one network path. "1 of 3
+  vs 0 of 3 degraded" agrees with the cold-start hypothesis but does not prove it
+  statistically. The cold-start timeout reproduced once more outside the serve trials: the
+  first repeat in `repeat_row.py`, which does not warm up, degraded.
+- With the warm-up, first-request latency (up to 1539 ms end to end) still sits close to the
+  1500 ms parse budget. The warm-up removes cold-connection cost. It does not add headroom
+  against slow model responses.
+- The degraded place list is a set: every member has rank 1, and ties are broken by
+  `contact_id` (S04-AC-64, S04-Q28). Under forced degrade this recovers location_only queries
+  (recall 0 -> 1.0, MRR 0.5156) but rarely descriptive ones (2 of 22). There the expected
+  contact usually ties with many other contacts within 2000 m of the street, and the
+  `contact_id` tie-break pushes it past rank 10. Seen live as well: P-pc_brk_001_no_name_01
+  degraded with a Curlew Way place and the contact unranked.
+- The forced-degrade numbers come from an artificial 0 ms parse budget. They measure the
+  degraded branch alone, not live behaviour.
+- Each OpenAI eval is a single live run. It does not record the parse or `location_source` per
+  row, so the attribution of the hybrid no_name_01 move is inferred.
+- Same frozen golden set over the same synthetic dataset. This is not a held-out test.
+- Side observation, present in both trees and not caused by P04g: stopping `hcs serve` with
+  SIGINT ends with a `KeyboardInterrupt` traceback raised during the pymongo `client.close()`
+  in `_serve`'s `finally`, after uvicorn has already logged a clean shutdown.

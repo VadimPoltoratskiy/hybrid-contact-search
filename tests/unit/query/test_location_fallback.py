@@ -404,7 +404,9 @@ async def test_s04_ac57_no_scan_on_baseline_paths() -> None:
     assert comparable(lexical.response) == comparable(plain_lexical.response)
     assert lexical.trace["location_source"] is None
 
-    # degraded at the parse stage: a zero parse timeout, and a failing parse
+    # degraded at the parse stage: a zero parse timeout, and a failing parse. As amended by
+    # S04-AC-63 (ADR-014) the degraded branch makes exactly one scan and a place query near
+    # Hollowmere; no scenario contact lies within 2000 m, so the response is the baseline.
     baseline = {**comparable(lexical.response), "degraded": True}
     degraded_cases: list[tuple[dict[str, Any] | None, dict[str, Any]]] = [
         (script, {"parse_timeout_ms": 0}),
@@ -415,7 +417,11 @@ async def test_s04_ac57_no_scan_on_baseline_paths() -> None:
         plain = build_harness(parse_script=parse_script, **overrides)
         response = await h.search.search(scn.LEAD_A, HOLLOWMERE_QUERY)
         assert response.degraded is True
-        assert h.geocoder.place_calls == []
+        assert h.geocoder.place_calls == [("find_places", HOLLOWMERE_QUERY)]
+        assert h.store.calls_to("vector_search") == []
+        assert h.store.calls_to("lexical_search")[-1].arg.near == GeoCircle(
+            lat=HOLLOWMERE_POINT[0], lng=HOLLOWMERE_POINT[1], radius_m=2000
+        )
         assert comparable(response) == baseline
         assert comparable(response) == comparable(
             await plain.search.search(scn.LEAD_A, HOLLOWMERE_QUERY)

@@ -19,6 +19,7 @@ from contact_search.domain.fusion import (
     LexicalFusion,
     TieredHit,
     choose_lexical_fusion,
+    fuse_degraded_place,
     group_chunks,
     has_content_beyond_place,
     is_place_only_lexical,
@@ -476,3 +477,37 @@ def test_s04_ac50_tiered_hit_is_domain_and_frozen() -> None:
         tiered.tier = 0  # type: ignore[misc]
     assert TieredHit.__module__ == "contact_search.domain.fusion"
     assert (tiered.chunk_id, tiered.score) == ("f:1", 0.5)
+
+
+# ---------------------------------------------------------------- P04g-T1: degraded place fusion
+
+
+def test_s04_ac64_degraded_place_worked_example() -> None:
+    fused = fuse_degraded_place(["A", "B"], {"B", "C", "D"}, k=60)
+    assert [e.contact_id for e in fused] == ["B", "A", "C", "D"]
+    assert [e.score for e in fused] == [1 / 62 + 1 / 61, 1 / 61, 1 / 61, 1 / 61]
+    assert [e.lexical_rank for e in fused] == [1, 2, 3, 4]
+    assert all(e.semantic_rank is None for e in fused)
+
+
+def test_s04_ac64_place_is_a_set() -> None:
+    as_set = fuse_degraded_place(["A", "B"], {"B", "C", "D"}, k=60)
+    as_list = fuse_degraded_place(["A", "B"], ["D", "C", "B", "C"], k=60)
+    assert as_list == as_set
+
+
+def test_s04_ac64_caps_at_twenty() -> None:
+    place = [f"c{i:02d}" for i in range(60)]
+    fused = fuse_degraded_place([], reversed(place), k=60)
+    assert len(fused) == RESULT_CAP == 20
+    assert [e.contact_id for e in fused] == sorted(place)[:20]
+    assert [e.lexical_rank for e in fused] == list(range(1, 21))
+
+
+def test_s04_ac64_empty_place_equals_positional_baseline() -> None:
+    fused = fuse_degraded_place(["A", "B", "C"], [], k=60)
+    expected = rrf(["A", "B", "C"], [], k=60)
+    assert [(e.contact_id, e.score, e.lexical_rank) for e in fused] == [
+        (e.contact_id, e.score, e.lexical_rank) for e in expected
+    ]
+    assert all(e.semantic_rank is None for e in fused)

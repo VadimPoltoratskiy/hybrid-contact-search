@@ -28,6 +28,7 @@ from tests.fakes.search import scenario as scn
 from tests.fakes.search.app import build_harness
 
 POOL_QUERY = "house with a pool near Lakeview Drive"
+PLACE_FREE_QUERY = "house with a pool near the old quarry"
 FULL_QUERY = "house with a pool near Lakeview Drive last spring"
 
 
@@ -247,11 +248,26 @@ async def test_s04_ac49_baseline_and_flag_off_unchanged() -> None:
     assert response.query_class == "name"
     assert _summary(response) == BASELINE_EXPECTED
 
-    # (c) a failed parse degrades to the positional baseline.
-    degraded = _harness(RuntimeError("parse failed"))
-    response = await degraded.search.search(scn.LEAD_A, POOL_QUERY)
+    # (c) a failed parse of a place-free query degrades to the positional baseline (S04-AC-65).
+    degraded = build_harness(
+        parse_script={PLACE_FREE_QUERY: RuntimeError("parse failed")},
+        store_kwargs={"lexical_script": _lexical_script, "vector_script": _vector_script},
+        rrf_k=60,
+    )
+    response = await degraded.search.search(scn.LEAD_A, PLACE_FREE_QUERY)
     assert response.degraded is True
     assert _summary(response) == BASELINE_EXPECTED
+
+    # (d) a failed parse of a query naming a place fuses the baseline with the place set
+    # (S04-AC-64, ADR-014): the script returns [A, B, C] for both lexical calls.
+    place = _harness(RuntimeError("parse failed"))
+    response = await place.search.search(scn.LEAD_A, POOL_QUERY)
+    assert response.degraded is True
+    assert _summary(response) == [
+        (A, 1 / 61 + 1 / 61, 1, None),
+        (B, 1 / 62 + 1 / 61, 2, None),
+        (C, 1 / 63 + 1 / 61, 3, None),
+    ]
 
 
 async def test_s04_ac49_choice_spy_receives_parse_and_clauses(

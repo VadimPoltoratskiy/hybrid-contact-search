@@ -1,6 +1,12 @@
-"""P05-T8: ``bootstrap.eval`` wiring, preflight mapping and ``main`` (hermetic, no client)."""
+"""P05-T8: ``bootstrap.eval`` wiring, preflight mapping and ``main`` (hermetic, no client).
 
+P04g-T6: the model warm-up runs after a passing preflight when ``semantic`` or ``hybrid`` is
+selected (S04-AC-59..S04-AC-62).
+"""
+
+import logging
 import shutil
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,6 +23,7 @@ from contact_search.config import Settings
 from contact_search.domain.security import scope_from_auth
 from contact_search.eval import golden
 from contact_search.eval.ground_truth import load_ground_truth
+from contact_search.query.warmup import WARMUP_EMBED_TEXT, WARMUP_QUERY
 from tests.fakes.search import scenario as scn
 from tests.fakes.search.geocoder import FakeGeocoder
 from tests.fakes.search.models import FaultyEmbedder, RecordingChatModel
@@ -334,3 +341,105 @@ def test_s05_ac21_context_holds_no_tokens(
     for token in kit.TOKENS:
         assert token not in text
     assert wired.registry_calls == [dataset.data_dir / "users.json"]
+
+
+# ---------------------------------------------------------------- S04-AC-59..S04-AC-62 (P04g-T6)
+
+
+_REAL_BUILD_CHAT = eval_boot.common.build_chat_model
+_REAL_BUILD_EMBEDDER = eval_boot.common.build_embedder
+
+
+class _FailingWarmupChat(RecordingChatModel):
+    """Raises on the warm-up text only; every other parse goes to the heuristic model."""
+
+    async def parse_query(self, query: str, *, today: date) -> object:
+        self.parse_calls.append((query, today))
+        if query == WARMUP_QUERY:
+            raise RuntimeError("sk-test warm-up secret")
+        return await self.inner.parse_query(query, today=today)
+
+
+def _eval_spies(
+    monkeypatch: pytest.MonkeyPatch, chat_type: type[RecordingChatModel] = RecordingChatModel
+) -> SimpleNamespace:
+    spies = SimpleNamespace(chats=[], embedders=[])
+
+    def _chat(settings: Settings, *, gazetteer: Gazetteer) -> RecordingChatModel:
+        inner = _REAL_BUILD_CHAT(settings, gazetteer=gazetteer)
+        assert isinstance(inner, HeuristicChatModel)
+        spies.chats.append(chat_type(inner))
+        return spies.chats[-1]
+
+    def _embedder(settings: Settings) -> FaultyEmbedder:
+        inner = _REAL_BUILD_EMBEDDER(settings)
+        assert isinstance(inner, HashingEmbedder)
+        spies.embedders.append(FaultyEmbedder(inner))
+        return spies.embedders[-1]
+
+    monkeypatch.setattr(eval_boot.common, "build_chat_model", _chat)
+    monkeypatch.setattr(eval_boot.common, "build_embedder", _embedder)
+    return spies
+
+
+def test_s04_ac59_eval_hybrid_warms_up_before_first_query(
+    wired: SimpleNamespace, kit: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _script(monkeypatch, "pass")
+    # a presence check that passes, so the golden queries run after the warm-up
+    monkeypatch.setattr(
+        eval_boot.contact_directory, "MongoContactDirectory", lambda db: kit.StubDirectory()
+    )
+    spies = _eval_spies(monkeypatch)
+    eval_boot.main(["--modes", "lexical,hybrid"])
+    [chat] = spies.chats
+    [embedder] = spies.embedders
+    assert len(chat.parse_calls) > 1  # golden queries were parsed after the warm-up
+    assert len(embedder.calls) > 1
+    assert chat.parse_calls[0] == (WARMUP_QUERY, date(2026, 6, 1))
+    assert embedder.calls[0] == ("embed_query", WARMUP_EMBED_TEXT)
+    assert [q for q, _ in chat.parse_calls].count(WARMUP_QUERY) == 1
+    assert [t for _, t in embedder.calls].count(WARMUP_EMBED_TEXT) == 1
+    assert eval_boot.wants_warm_up(["semantic"]) is True
+    assert eval_boot.wants_warm_up(["lexical", "hybrid"]) is True
+
+
+def test_s04_ac62_eval_lexical_only_no_warm_up(
+    wired: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _script(monkeypatch, "pass")
+    spies = _eval_spies(monkeypatch)
+    eval_boot.main(["--modes", "lexical"])
+    assert eval_boot.wants_warm_up(["lexical"]) is False
+    assert all(c.calls == [] for c in spies.chats)
+    assert all(e.calls == [] for e in spies.embedders)
+
+
+def test_s04_ac60_eval_preflight_failure_no_warm_up(
+    wired: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _script(monkeypatch, "unreachable")
+    spies = _eval_spies(monkeypatch)
+    assert eval_boot.main(["--modes", "lexical,hybrid"]) == 3
+    assert all(c.calls == [] for c in spies.chats)
+    assert all(e.calls == [] for e in spies.embedders)
+
+
+def test_s04_ac60_eval_warm_up_failure_not_fatal(
+    wired: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="contact_search")
+    _script(monkeypatch, "pass")
+    _eval_spies(monkeypatch)
+    without_failure = eval_boot.main(["--modes", "lexical,hybrid"])
+    caplog.clear()
+
+    spies = _eval_spies(monkeypatch, _FailingWarmupChat)
+    assert eval_boot.main(["--modes", "lexical,hybrid"]) == without_failure
+    [chat] = spies.chats
+    assert chat.parse_calls[0] == (WARMUP_QUERY, date(2026, 6, 1))
+    failed = [r for r in caplog.records if getattr(r, "event", None) == "model_warmup_failed"]
+    assert len(failed) == 1
+    assert (failed[0].__dict__["call"], failed[0].__dict__["cause"]) == ("parse", "error")
+    for record in caplog.records:
+        assert "sk-test" not in record.getMessage() + repr(record.__dict__)

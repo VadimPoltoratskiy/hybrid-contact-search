@@ -14,7 +14,7 @@ hermetic tests can monkeypatch them. Messages never carry the URI, a token or th
 
 import asyncio
 import functools
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Final
@@ -111,6 +111,28 @@ async def run_preflight(
     return None
 
 
+def wants_warm_up(modes: Sequence[str]) -> bool:
+    """The model warm-up runs only when a mode that calls the models is selected (S04-AC-62)."""
+    return "semantic" in modes or "hybrid" in modes
+
+
+async def run_preflight_and_warm_up(
+    db: AsyncDatabase[dict[str, Any]],
+    settings: Settings,
+    embedder: Embedder,
+    *,
+    warm: Callable[[], Awaitable[None]] | None,
+) -> PreconditionFailure | None:
+    """The preflight, then the warm-up only when it passed (S04-AC-59, PLAN OQ #9).
+
+    The warm-up runs before the presence check and the first query; it is never fatal.
+    """
+    failure = await run_preflight(db, settings, embedder)
+    if failure is None and warm is not None:
+        await warm()
+    return failure
+
+
 def _config_failure(exc: common.ConfigError) -> PreconditionFailure:
     """``config_invalid``; the runner fills ``<seed>`` from the manifest or the golden meta."""
     message = str(exc)
@@ -171,7 +193,13 @@ async def _amain(
             search=services.search,
             explain=services.explain,
             directory=contact_directory.MongoContactDirectory(db),
-            preflight=functools.partial(run_preflight, db, settings, embedder),
+            preflight=functools.partial(
+                run_preflight_and_warm_up,
+                db,
+                settings,
+                embedder,
+                warm=services.search.warm_up if wants_warm_up(opts.modes) else None,
+            ),
         )
 
     try:

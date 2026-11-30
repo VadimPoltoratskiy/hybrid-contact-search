@@ -171,9 +171,53 @@ def test_s04_ac9_baseline_should_clauses() -> None:
 
 
 def test_s04_ac10_empty_should_returns_none() -> None:
-    coarse = LocationFilter(field="zip", values=("78734",))
     assert lexical_pipeline(SCOPE, LexicalQuery(limit=50)) is None
-    assert lexical_pipeline(SCOPE, LexicalQuery(coarse=coarse, limit=50)) is None
+
+
+# ---------------------------------------------------------------- S04-AC-63 (ADR-014)
+
+
+@pytest.mark.parametrize(
+    "coarse",
+    [
+        LocationFilter(field="zip", values=("40714",)),
+        LocationFilter(field="city", values=("Harrow Bay",)),
+    ],
+    ids=["zip", "city"],
+)
+def test_s04_ac63_coarse_only_place_pipeline(coarse: LocationFilter) -> None:
+    field, value = coarse.field, coarse.values[0]
+    pipeline = lexical_pipeline(SCOPE, LexicalQuery(coarse=coarse, limit=50))
+    assert pipeline is not None
+    stage = _search_stage(pipeline)
+    compound = stage["compound"]
+    assert compound["should"] == [{"equals": {"path": field, "value": value}}]
+    assert compound["minimumShouldMatch"] == 1
+    assert compound["filter"] == security_compound_filter(SCOPE)
+    assert pipeline[1] == {"$limit": 50}
+    assert "text" not in _walk_keys(pipeline)
+    assert not any("$match" in s for s in pipeline)
+
+
+def test_s04_ac63_near_only_place_pipeline() -> None:
+    near = GeoCircle(lat=30.25909, lng=-97.75085, radius_m=2000)
+    pipeline = lexical_pipeline(SCOPE, LexicalQuery(near=near, limit=50))
+    assert pipeline is not None
+    compound = _search_stage(pipeline)["compound"]
+    assert compound["should"] == [
+        {
+            "geoWithin": {
+                "path": "address.location",
+                "circle": {
+                    "center": {"type": "Point", "coordinates": [-97.75085, 30.25909]},
+                    "radius": 2000,
+                },
+            }
+        }
+    ]
+    assert compound["filter"] == security_compound_filter(SCOPE)
+    assert pipeline[1] == {"$limit": 50}
+    assert "text" not in _walk_keys(pipeline)
 
 
 # ---------------------------------------------------------------- AC-5, S04-AC-19, S04-AC-20

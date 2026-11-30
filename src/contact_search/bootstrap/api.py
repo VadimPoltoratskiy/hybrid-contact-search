@@ -172,6 +172,8 @@ async def _serve(settings: Settings, registry: dict[str, AuthContext], today: da
             explain=services.explain,
             feedback=services.feedback,
             registry=registry,
+            # the model warm-up runs in the lifespan only with the flag on (S04-AC-59, S04-AC-62)
+            startup=services.search.warm_up if settings.semantic_enabled else None,
         )
         server = uvicorn.Server(uvicorn.Config(app, host=SERVE_HOST, port=SERVE_PORT))
         await server.serve()

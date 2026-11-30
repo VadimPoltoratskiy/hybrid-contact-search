@@ -1,5 +1,8 @@
 """P04b-T3: composition root and ``hcs serve`` (S04-AC-42, S04-AC-43, AC-13). Hermetic.
 
+P04g-T6: the served app warms the models up in its lifespan only with the flag on (S04-AC-59,
+S04-AC-62).
+
 No real ``AsyncMongoClient`` is ever built (its monitors open sockets): the P00 client builder
 is stubbed. Settings are always built with ``_env_file=None``.
 """
@@ -10,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import fields
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 
 import pytest
@@ -22,8 +26,10 @@ from contact_search.bootstrap import api
 from contact_search.bootstrap.common import TokenRegistryError
 from contact_search.config import Settings
 from contact_search.query.service import QuerySettings
+from contact_search.query.warmup import WARMUP_EMBED_TEXT, WARMUP_QUERY
 from tests.fakes.search import scenario as scn
 from tests.fakes.search.geocoder import FakeGeocoder
+from tests.fakes.search.models import FaultyEmbedder, RecordingChatModel
 
 REGISTRY = {
     "tok-serve-0001": {
@@ -341,5 +347,81 @@ def test_s04_ac43_fake_provider_never_imports_langchain_openai(
         settings, db=cast(Any, StubDb()), today=scn.TODAY, now=lambda: scn.NOW
     )
     assert services.search is not None
+    assert "langchain_openai" not in sys.modules
+    assert "openai" not in sys.modules
+
+
+# ---------------------------------------------------------------- S04-AC-59 / S04-AC-62 (P04g-T6)
+
+
+def _model_spies(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Wrap the served chat model and embedder in call-recording spies."""
+    spies = SimpleNamespace(chats=[], embedders=[])
+    original_chat = api.build_chat_model
+    original_embedder = api.build_embedder
+
+    def _chat(settings: Settings, *, gazetteer: Gazetteer) -> RecordingChatModel:
+        inner = original_chat(settings, gazetteer=gazetteer)
+        assert isinstance(inner, HeuristicChatModel)
+        spies.chats.append(RecordingChatModel(inner))
+        return spies.chats[-1]
+
+    def _embedder(settings: Settings) -> FaultyEmbedder:
+        inner = original_embedder(settings)
+        assert isinstance(inner, HashingEmbedder)
+        spies.embedders.append(FaultyEmbedder(inner))
+        return spies.embedders[-1]
+
+    monkeypatch.setattr(api, "build_chat_model", _chat)
+    monkeypatch.setattr(api, "build_embedder", _embedder)
+    return spies
+
+
+def _serve_with_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str) -> SimpleNamespace:
+    _write_data_dir(tmp_path)
+    monkeypatch.setenv("HCS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HCS_SEMANTIC_ENABLED", flag)
+    _settings_loader(monkeypatch)
+    _serve_stubs(monkeypatch)
+    spies = _model_spies(monkeypatch)
+    assert api.main([]) == 0
+    [chat] = spies.chats
+    [embedder] = spies.embedders
+    assert chat.calls == []  # nothing before the lifespan
+    assert embedder.calls == []
+    return SimpleNamespace(chat=chat, embedder=embedder, app=FakeServer.instances[0].config.app)
+
+
+def test_s04_ac59_serve_warms_up_with_flag_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = _serve_with_flag(tmp_path, monkeypatch, "true")
+    with TestClient(served.app) as client:
+        # the injected today: HCS_TODAY from the hermetic conftest, never date.today()
+        assert served.chat.parse_calls == [(WARMUP_QUERY, scn.TODAY)]
+        assert served.embedder.calls == [("embed_query", WARMUP_EMBED_TEXT)]
+        assert client.get("/healthz").status_code == 200
+
+
+def test_s04_ac62_serve_no_warm_up_with_flag_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = _serve_with_flag(tmp_path, monkeypatch, "false")
+    with TestClient(served.app) as client:
+        assert client.get("/healthz").status_code == 200
+    assert served.chat.calls == []
+    assert served.embedder.calls == []
+
+
+def test_s04_ac62_fake_provider_warm_up_no_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in [m for m in sys.modules if m.split(".")[0] in ("langchain_openai", "openai")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setenv("HCS_MODEL_PROVIDER", "fake")
+    served = _serve_with_flag(tmp_path, monkeypatch, "true")
+    with TestClient(served.app):
+        assert len(served.chat.parse_calls) == 1
+        assert len(served.embedder.calls) == 1
     assert "langchain_openai" not in sys.modules
     assert "openai" not in sys.modules

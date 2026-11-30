@@ -140,6 +140,14 @@ class InMemorySearchStore:
             values = {v.lower() for v in query.coarse.values}
             if not isinstance(stored, str) or stored.lower() not in values:
                 return None
+            coarse_only = (
+                not query.name_text
+                and query.email is None
+                and query.phone is None
+                and query.near is None
+            )
+            if coarse_only:  # the equality is the only match condition (S04-AC-63)
+                return 1.0
         score = 0.0
         matched = False
         if query.name_text:

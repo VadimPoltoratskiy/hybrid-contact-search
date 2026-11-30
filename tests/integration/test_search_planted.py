@@ -296,3 +296,52 @@ async def test_s04_ac55_planted_location_only_found_without_model_location(
             problems += [f"{label}: {b}" for b in _out_of_scope(p, auth, run.response)]
     assert pairs > 0
     assert problems == []
+
+
+# ---------------------------------------------------------------- S04-AC-63 (P04g-T7, ADR-014)
+
+
+async def test_s04_ac63_forced_degrade_returns_place_contacts(
+    planted: Planted, e2e_db_name: str
+) -> None:
+    """A zero parse timeout degrades every search; the gazetteer place query still finds it."""
+    p = planted
+    cases = p.cases("location_only")
+    assert cases, "the manifest must plant location_only cases"
+    settings = Settings(_env_file=None, db=e2e_db_name, data_dir=_data_dir(), parse_timeout_ms=0)
+    today = date.fromisoformat(p.manifest["today"])
+    services = build_query_services(
+        settings,
+        db=p.db,
+        today=today,
+        now=lambda: datetime.combine(today, datetime.now(UTC).time(), UTC),
+    )
+    problems: list[str] = []
+    pairs = 0
+    olive_users: list[str] = []
+    for case in cases:
+        expected = set(case["expected_contact_ids"])
+        for auth in _visible_users(p, case):
+            pairs += 1
+            run = await services.search.run(auth, case["query"], "hybrid")
+            response = run.response
+            label = f"{case['case_id']}/{auth.user_id}"
+            if response.degraded is not True:
+                problems.append(f"{label}: not degraded")
+            if run.trace["location_source"] != "gazetteer_fallback":
+                problems.append(f"{label}: location_source {run.trace['location_source']!r}")
+            if not expected & {r.contact_id for r in response.results}:
+                problems.append(f"{label}: no expected contact")
+            if any(r.semantic_rank is not None or r.evidence != () for r in response.results):
+                problems.append(f"{label}: semantic part in a degraded response")
+            if response.possible_new_leads != () or response.relaxations != ():
+                problems.append(f"{label}: leads or relaxations in a degraded response")
+            problems += [f"{label}: {b}" for b in _out_of_scope(p, auth, response)]
+            if case["case_id"] == "pc_brk_001_location_only_01":
+                assert case["query"] == "contacts around Olive Way"
+                if "c_10067" not in {r.contact_id for r in response.results}:
+                    problems.append(f"{label}: c_10067 missing for Olive Way")
+                olive_users.append(auth.user_id)
+    assert pairs > 0
+    assert len(olive_users) == 2  # both visible users of the Olive Way case were checked
+    assert problems == []

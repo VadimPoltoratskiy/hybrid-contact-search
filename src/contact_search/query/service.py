@@ -8,6 +8,12 @@ The lexical baseline (D9, A.7) is one function, reused by the name, email and ph
 flag off, every degraded search and eval lexical mode. It never awaits ``ChatModel`` or
 ``Embedder`` (P1-LEX). Every store call carries the scope built from the auth context
 (SEC-P2); nothing parsed from the query or the model output can change it (S04-AC-7).
+
+A degraded hybrid search (AC-9, S04-AC-63..S04-AC-68, ADR-014) uses no parse output: it scans
+the normalised query for a gazetteer place in a fresh ``search_timeout_ms`` window and, with a
+place, runs one scoped place lexical query next to the unchanged baseline and fuses the two with
+``fuse_degraded_place``. No place, or a failed place query, gives exactly the baseline. No model,
+embedding or vector call is made there.
 """
 
 import asyncio
@@ -19,9 +25,12 @@ from datetime import date, datetime
 from typing import Any, Final, Literal
 
 from contact_search.domain.contracts import QueryClass
+from contact_search.domain.filters import LocationPlan
 from contact_search.domain.fusion import (
+    FusedEntry,
     LexicalFusion,
     choose_lexical_fusion,
+    fuse_degraded_place,
     lexical_ranking,
     possible_new_leads,
     rrf,
@@ -52,8 +61,11 @@ from contact_search.query.semantic import (
     SearchPlan,
     SemanticBranch,
     SemanticOutcome,
+    call_until,
     log_event,
+    place_lexical_query,
 )
+from contact_search.query.warmup import warm_up_models
 
 type Mode = Literal["lexical", "semantic", "hybrid"]
 MODES: Final[frozenset[str]] = frozenset({"lexical", "semantic", "hybrid"})
@@ -135,6 +147,39 @@ def _plan_source(plan: SearchPlan | None) -> LocationSource | None:
     return plan.location_source if plan is not None else None
 
 
+def _lexical_response(
+    fused: list[FusedEntry],
+    hits: list[LexicalHit],
+    search_id: str,
+    query_class: QueryClass,
+    *,
+    degraded: bool,
+) -> SearchResponse:
+    """A response from lexical hits only: no semantic rank, evidence, leads or relaxations."""
+    names: dict[str, str] = {}
+    for hit in hits:
+        names.setdefault(hit.contact_id, _full_name(hit.first_name, hit.last_name))
+    results = tuple(
+        SearchResult(
+            contact_id=e.contact_id,
+            name=names[e.contact_id],
+            score=e.score,
+            lexical_rank=e.lexical_rank,
+            semantic_rank=None,
+            evidence=(),
+        )
+        for e in fused
+    )
+    return SearchResponse(
+        search_id=search_id,
+        query_class=query_class,
+        degraded=degraded,
+        relaxations=(),
+        results=results,
+        possible_new_leads=(),
+    )
+
+
 class SearchService:
     def __init__(
         self,
@@ -152,6 +197,9 @@ class SearchService:
     ) -> None:
         self._store = store
         self._log = log
+        self._chat = chat
+        self._embedder = embedder
+        self._today = today
         self._settings = settings
         self._now = now
         self._exclusion_terms = exclusion_terms
@@ -184,6 +232,16 @@ class SearchService:
             "relaxations": list(result.response.relaxations),
         }
         return ModeRun(response=result.response, trace=trace)
+
+    async def warm_up(self) -> None:
+        """The startup warm-up (S04-AC-59..S04-AC-62): one bounded parse and embedding call.
+
+        A no-op with the semantic flag off (S04-AC-62). Never touches the store, the search log
+        or the parse cache, and never raises for a model timeout or error (S04-AC-60, S04-AC-61).
+        """
+        if not self._settings.semantic_enabled:
+            return
+        await warm_up_models(self._chat, self._embedder, today=self._today)
 
     # -------------------------------------------------------------- pipeline
 
@@ -244,29 +302,8 @@ class SearchService:
         degraded: bool,
     ) -> SearchResponse:
         hits = await self._store.lexical_search(scope, baseline_query(normalized))
-        names: dict[str, str] = {}
-        for hit in hits:
-            names.setdefault(hit.contact_id, _full_name(hit.first_name, hit.last_name))
         fused = rrf(lexical_ranking(hits), [], k=self._settings.rrf_k)
-        results = tuple(
-            SearchResult(
-                contact_id=e.contact_id,
-                name=names[e.contact_id],
-                score=e.score,
-                lexical_rank=e.lexical_rank,
-                semantic_rank=None,
-                evidence=(),
-            )
-            for e in fused
-        )
-        return SearchResponse(
-            search_id=search_id,
-            query_class=query_class,
-            degraded=degraded,
-            relaxations=(),
-            results=results,
-            possible_new_leads=(),
-        )
+        return _lexical_response(fused, hits, search_id, query_class, degraded=degraded)
 
     async def _hybrid(
         self, scope: SecurityScope, normalized: str, search_id: str, query_class: QueryClass
@@ -274,7 +311,7 @@ class SearchService:
         deadline = self._branch.deadline()
         plan = await self._branch.parse_and_plan(normalized, search_id=search_id, deadline=deadline)
         if isinstance(plan, Degraded):
-            return await self._degraded(scope, normalized, search_id, plan)
+            return await self._degraded(scope, normalized, search_id)
 
         lex_task: asyncio.Task[list[LexicalHit]] | None = None
         if plan.lexical is not None:  # skipped when `should` would be empty (S04-AC-10)
@@ -293,7 +330,7 @@ class SearchService:
             await asyncio.gather(*tasks, return_exceptions=True)
 
         if isinstance(outcome, Degraded):
-            return await self._degraded(scope, normalized, search_id, outcome)
+            return await self._degraded(scope, normalized, search_id)
         # The validated, unrelaxed parse and the built lexical clauses (S04-AC-49).
         response = self._fuse(
             outcome,
@@ -311,17 +348,92 @@ class SearchService:
             location_source=outcome.location_source,
         )
 
-    async def _degraded(
-        self, scope: SecurityScope, normalized: str, search_id: str, degraded: Degraded
+    async def _degraded(self, scope: SecurityScope, normalized: str, search_id: str) -> _Run:
+        """The degraded hybrid response (AC-9, S04-AC-34, S04-AC-63..S04-AC-68, ADR-014).
+
+        Reached only from ``_hybrid`` after the cause was logged; no field of the parse output
+        or the abandoned plan is read (SEC-P3). The scan and the place query share one fresh
+        ``search_timeout_ms`` window; the baseline call stays unbounded as on every other path.
+        """
+        window = asyncio.get_running_loop().time() + self._settings.search_timeout_ms / 1000
+        location = None
+        try:
+            async with asyncio.timeout_at(window):
+                location = await self._branch.scan_location(normalized, search_id=search_id)
+        except TimeoutError as exc:
+            self._place_unavailable(search_id, "scan", exc)
+        if location is None:
+            return await self._degraded_baseline(scope, normalized, search_id)
+
+        place_task = asyncio.create_task(self._place_hits(scope, location, deadline=window))
+        try:
+            base_hits = await self._store.lexical_search(scope, baseline_query(normalized))
+        except BaseException:  # a baseline StoreError is a 503 (S04-AC-37)
+            place_task.cancel()
+            await asyncio.gather(place_task, return_exceptions=True)
+            raise
+        try:
+            place_hits = await place_task
+        except Exception as exc:  # a store error or the bound: baseline only (S04-AC-65)
+            self._place_unavailable(search_id, "place_query", exc)
+            fused = rrf(lexical_ranking(base_hits), [], k=self._settings.rrf_k)
+            response = _lexical_response(fused, base_hits, search_id, "descriptive", degraded=True)
+            return _Run(
+                response=response,
+                scope=scope,
+                normalized=normalized,
+                filter=None,
+                location_source=None,
+            )
+        fused = fuse_degraded_place(
+            lexical_ranking(base_hits),
+            [h.contact_id for h in place_hits],
+            k=self._settings.rrf_k,
+        )
+        response = _lexical_response(
+            fused, [*base_hits, *place_hits], search_id, "descriptive", degraded=True
+        )
+        return _Run(
+            response=response,
+            scope=scope,
+            normalized=normalized,
+            filter=_filter_trace(ParsedQuery(), location.vector),
+            location_source="gazetteer_fallback",
+        )
+
+    async def _place_hits(
+        self, scope: SecurityScope, location: LocationPlan, *, deadline: float
+    ) -> list[LexicalHit]:
+        """The scoped place query (S04-AC-63), abandoned at ``deadline``.
+
+        The store call is created only when this task runs, so a task cancelled before it
+        starts leaves no un-awaited coroutine behind.
+        """
+        query = place_lexical_query(location)
+        return await call_until(self._store.lexical_search(scope, query), deadline=deadline)
+
+    async def _degraded_baseline(
+        self, scope: SecurityScope, normalized: str, search_id: str
     ) -> _Run:
-        """The baseline with ``degraded`` true and ``query_class`` descriptive (S04-AC-34)."""
+        """The baseline with ``degraded`` true and ``query_class`` descriptive (S04-AC-65)."""
         response = await self._baseline(scope, normalized, search_id, "descriptive", degraded=True)
         return _Run(
             response=response,
             scope=scope,
             normalized=normalized,
-            filter=_plan_trace(degraded.plan),
-            location_source=_plan_source(degraded.plan),
+            filter=None,
+            location_source=None,
+        )
+
+    @staticmethod
+    def _place_unavailable(search_id: str, stage: str, exc: Exception) -> None:
+        log_event(
+            logging.WARNING,
+            "degraded_place_unavailable",
+            search_id=search_id,
+            stage=stage,
+            cause="timeout" if isinstance(exc, TimeoutError) else "error",
+            error_type=type(exc).__name__,
         )
 
     async def _semantic_only(
